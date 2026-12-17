@@ -44,46 +44,65 @@ function jsonError(res, status, message) {
   return res.status(status).json({ success: false, error: message });
 }
 
-function getOrderDetails(body, orderReference, paymentMethod, paymentStatus) {
-  const amount = Number(body.amount);
-  const quantity = Math.max(1, Math.floor(Number(body.quantity) || 1));
+// Treat missing values and the literal strings "undefined"/"null" as empty.
+// This prevents bad checkoutData values from being written into Google Sheets.
+function cleanText(value, fallback = "") {
+  if (value === undefined || value === null) return fallback;
+  const text = String(value).trim();
+  if (!text || /^(undefined|null)$/i.test(text)) return fallback;
+  return text;
+}
 
-  if (
-    !body.name || !body.email || !body.phone || !body.pin || !body.address ||
-    !body.product || !Number.isFinite(amount) || amount <= 0
-  ) {
-    const error = new Error("Some required order details are missing or invalid.");
+function cleanNumber(value, fallback = 0) {
+  if (value === undefined || value === null || value === "") return fallback;
+  const number = Number(value);
+  return Number.isFinite(number) ? number : fallback;
+}
+
+function getOrderDetails(body, orderReference, paymentMethod, paymentStatus) {
+  const amount = cleanNumber(body.amount, 0);
+  const quantity = Math.max(1, Math.floor(cleanNumber(body.quantity, 1)));
+  const name = cleanText(body.name);
+  const email = cleanText(body.email);
+  const phone = cleanText(body.phone);
+  const pin = cleanText(body.pin);
+  const address = cleanText(body.address);
+  const product = cleanText(body.product, "Aura Wardrobe Product");
+
+  if (!name || !email || !phone || !pin || !address || !product || amount <= 0) {
+    const error = new Error("Some required order details are missing or invalid. Please check the checkout form and try again.");
     error.statusCode = 400;
     throw error;
   }
 
-  const unitPrice = Number(body.perPiecePrice || body.price || 0);
-  const basePrice = Number(body.basePrice || body.price || unitPrice || 0);
+  const unitPrice = cleanNumber(body.perPiecePrice, cleanNumber(body.price, 0));
+  const basePrice = cleanNumber(body.basePrice, cleanNumber(body.price, unitPrice));
+  const requestedTotal = cleanNumber(body.totalPrice, amount);
 
   return {
-    orderReference: String(orderReference || ""),
-    name: String(body.name).trim(),
-    email: String(body.email).trim(),
-    phone: String(body.phone).trim(),
-    pin: String(body.pin).trim(),
-    landmark: String(body.landmark || "").trim(),
-    house: String(body.house || "").trim(),
-    address: String(body.address).trim(),
-    product: String(body.product),
-    price: Number.isFinite(Number(body.price)) ? Number(body.price) : unitPrice,
-    basePrice: Number.isFinite(basePrice) ? basePrice : unitPrice,
-    perPiecePrice: Number.isFinite(unitPrice) ? unitPrice : 0,
-    totalPrice: Number.isFinite(Number(body.totalPrice)) ? Number(body.totalPrice) : amount,
-    amount: amount,
-    selectedSize: String(body.selectedSize || ""),
-    quantity: quantity,
-    image: String(body.image || ""),
-    productURL: String(body.productURL || ""),
+    orderReference: cleanText(orderReference),
+    name,
+    email,
+    phone,
+    pin,
+    landmark: cleanText(body.landmark),
+    house: cleanText(body.house),
+    address,
+    product,
+    price: cleanNumber(body.price, unitPrice),
+    basePrice,
+    perPiecePrice: unitPrice,
+    totalPrice: requestedTotal,
+    amount,
+    selectedSize: cleanText(body.selectedSize),
+    quantity,
+    image: cleanText(body.image),
+    productURL: cleanText(body.productURL),
     orderStatus: "Pending",
-    paymentStatus: paymentStatus,
-    paymentMethod: paymentMethod,
-    razorpay_order_id: String(body.razorpay_order_id || ""),
-    razorpay_payment_id: String(body.razorpay_payment_id || "")
+    paymentStatus,
+    paymentMethod,
+    razorpay_order_id: cleanText(body.razorpay_order_id),
+    razorpay_payment_id: cleanText(body.razorpay_payment_id)
   };
 }
 
