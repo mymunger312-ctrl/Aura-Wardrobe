@@ -23,7 +23,7 @@ app.use(cors({
   credentials: true
 }));
 
-app.use(express.json({ limit: "1mb" }));
+app.use(express.json({ limit: "16mb" }));
 
 const VERIFY_TOKEN = process.env.VERIFY_TOKEN;
 
@@ -49,7 +49,7 @@ function jsonError(res, status, message) {
 function cleanText(value, fallback = "") {
   if (value === undefined || value === null) return fallback;
   const text = String(value).trim();
-  if (!text || /^(undefined|null)$/i.test(text)) return fallback;
+  if (!text || /^(undefined|undefine|null)$/i.test(text)) return fallback;
   return text;
 }
 
@@ -85,24 +85,24 @@ function getOrderDetails(body, orderReference, paymentMethod, paymentStatus) {
 
   return {
     orderReference: cleanText(orderReference),
-    name: cleanText(body.name),
-    email: cleanText(body.email),
-    // A malformed/missing phone becomes blank; it does not block other fields.
+    name: cleanText(body.name) || cleanText(body.Name),
+    email: cleanText(body.email) || cleanText(body["Email ID"]),
+    // Accept the common checkout field variants while storing a normalized 10-digit number.
     phone: normalizeIndianPhone(body.phone) || normalizeIndianPhone(body.Phone) || normalizeIndianPhone(body.mobile) || normalizeIndianPhone(body.mobileNumber),
-    pin: cleanText(body.pin),
-    landmark: cleanText(body.landmark),
-    house: cleanText(body.house),
-    address: cleanText(body.address),
-    product: cleanText(body.product, "Aura Wardrobe Product"),
+    pin: cleanText(body.pin) || cleanText(body.pincode) || cleanText(body["Pin Code"]),
+    landmark: cleanText(body.landmark) || cleanText(body.Landmark),
+    house: cleanText(body.house) || cleanText(body["House No /Apartment No / Street No"]) || cleanText(body["House No /Apartment No /Street No"]),
+    address: cleanText(body.address) || cleanText(body.Address),
+    product: cleanText(body.product) || cleanText(body.productName) || cleanText(body.productTitle) || cleanText(body.title) || cleanText(body["Product Title"]) || "Aura Wardrobe Product",
     price: cleanNumber(body.price, unitPrice),
     basePrice,
     perPiecePrice: unitPrice,
     totalPrice: requestedTotal,
     amount,
-    selectedSize: cleanText(body.selectedSize),
+    selectedSize: cleanText(body.selectedSize) || cleanText(body.size) || cleanText(body.Size),
     quantity,
-    image: cleanText(body.image),
-    productURL: cleanText(body.productURL),
+    image: cleanText(body.image) || cleanText(body.productImage) || cleanText(body["Product Image"]),
+    productURL: cleanText(body.productURL) || cleanText(body.productUrl) || cleanText(body.url) || cleanText(body["Product URL"]),
     orderStatus: "Pending",
     paymentStatus,
     paymentMethod,
@@ -154,6 +154,62 @@ async function saveOrderToGoogleSheet(order) {
 // Simple Render health check. Open /health in a browser to confirm the server is running.
 app.get("/health", (req, res) => {
   res.json({ success: true, service: "Aura Wardrobe backend" });
+});
+
+// =====================================
+// REVIEW SUBMISSION: secure proxy to Google Apps Script
+// The Drive folder ID stays in Apps Script and is never sent to the browser.
+// =====================================
+app.post("/submit-review", async (req, res) => {
+  try {
+    const webhookUrl = process.env.ORDER_WEBHOOK_URL;
+    const webhookSecret = process.env.ORDER_WEBHOOK_SECRET;
+    if (!webhookUrl || !webhookSecret) {
+      return jsonError(res, 503, "Review storage is not configured on Render.");
+    }
+
+    const body = req.body || {};
+    const imageData = cleanText(body.image || body.Image || body.imageData || body.imageDataUrl);
+    const reviewPayload = {
+      action: "review",
+      secret: webhookSecret,
+      "Order ID": cleanText(body.orderId || body["Order ID"]),
+      "Product URL": cleanText(body.productURL || body["Product URL"]),
+      "Rating": cleanText(body.rating || body.Rating),
+      "Review": cleanText(body.review || body.Review),
+      "Image": imageData
+    };
+
+    if (!reviewPayload["Order ID"]) {
+      return jsonError(res, 400, "Order ID is required to submit a review.");
+    }
+
+    const scriptResponse = await fetch(webhookUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(reviewPayload)
+    });
+    const responseText = await scriptResponse.text();
+    let result;
+    try {
+      result = JSON.parse(responseText);
+    } catch (parseError) {
+      throw new Error("Google Apps Script returned an unexpected review response: " + responseText.slice(0, 200));
+    }
+
+    if (!scriptResponse.ok || !result || !["success", "duplicate"].includes(result.status)) {
+      throw new Error(result && result.message ? result.message : "Google Apps Script could not save the review.");
+    }
+
+    return res.json({
+      success: result.status === "success",
+      duplicate: result.status === "duplicate",
+      imageUrl: cleanText(result.imageUrl)
+    });
+  } catch (err) {
+    console.error("Review Submission Error:", err);
+    return jsonError(res, 502, err.message || "Review could not be submitted. Please try again.");
+  }
 });
 
 // =====================================
