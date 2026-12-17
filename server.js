@@ -59,18 +59,22 @@ function cleanNumber(value, fallback = 0) {
   return Number.isFinite(number) ? number : fallback;
 }
 
+// Store only the 10-digit Indian mobile number. Never add +91 in Google Sheets.
+function normalizeIndianPhone(value) {
+  let digits = cleanText(value).replace(/\D/g, "");
+  if (digits.length === 12 && digits.startsWith("91")) digits = digits.slice(2);
+  if (digits.length === 11 && digits.startsWith("0")) digits = digits.slice(1);
+  return /^[6-9]\d{9}$/.test(digits) ? digits : "";
+}
+
 function getOrderDetails(body, orderReference, paymentMethod, paymentStatus) {
   const amount = cleanNumber(body.amount, 0);
   const quantity = Math.max(1, Math.floor(cleanNumber(body.quantity, 1)));
-  const name = cleanText(body.name);
-  const email = cleanText(body.email);
-  const phone = cleanText(body.phone);
-  const pin = cleanText(body.pin);
-  const address = cleanText(body.address);
-  const product = cleanText(body.product, "Aura Wardrobe Product");
 
-  if (!name || !email || !phone || !pin || !address || !product || amount <= 0) {
-    const error = new Error("Some required order details are missing or invalid. Please check the checkout form and try again.");
+  // Keep the order itself savable even when an individual optional/customer field
+  // is missing or malformed. The sheet writer handles each column independently.
+  if (!Number.isFinite(amount) || amount <= 0) {
+    const error = new Error("The order amount is missing or invalid.");
     error.statusCode = 400;
     throw error;
   }
@@ -81,14 +85,15 @@ function getOrderDetails(body, orderReference, paymentMethod, paymentStatus) {
 
   return {
     orderReference: cleanText(orderReference),
-    name,
-    email,
-    phone,
-    pin,
+    name: cleanText(body.name),
+    email: cleanText(body.email),
+    // A malformed/missing phone becomes blank; it does not block other fields.
+    phone: normalizeIndianPhone(body.phone) || normalizeIndianPhone(body.Phone) || normalizeIndianPhone(body.mobile) || normalizeIndianPhone(body.mobileNumber),
+    pin: cleanText(body.pin),
     landmark: cleanText(body.landmark),
     house: cleanText(body.house),
-    address,
-    product,
+    address: cleanText(body.address),
+    product: cleanText(body.product, "Aura Wardrobe Product"),
     price: cleanNumber(body.price, unitPrice),
     basePrice,
     perPiecePrice: unitPrice,
@@ -166,11 +171,13 @@ app.post("/create-cod-order", async (req, res) => {
       "Pending"
     );
 
-    await saveOrderToGoogleSheet(order);
+    const sheetResult = await saveOrderToGoogleSheet(order);
 
     return res.json({
       success: true,
-      orderReference: orderReference
+      orderReference: orderReference,
+      partialSave: Boolean(sheetResult && sheetResult.partial),
+      failedColumns: sheetResult && Array.isArray(sheetResult.failedColumns) ? sheetResult.failedColumns : []
     });
   } catch (err) {
     console.error("COD Order Error:", err);
@@ -284,11 +291,13 @@ app.post("/verify-payment", async (req, res) => {
     order.razorpay_payment_id = razorpay_payment_id;
 
     try {
-      await saveOrderToGoogleSheet(order);
+      const sheetResult = await saveOrderToGoogleSheet(order);
       return res.json({
         success: true,
         orderSaved: true,
-        orderReference: order.orderReference
+        orderReference: order.orderReference,
+        partialSave: Boolean(sheetResult && sheetResult.partial),
+        failedColumns: sheetResult && Array.isArray(sheetResult.failedColumns) ? sheetResult.failedColumns : []
       });
     } catch (saveError) {
       // Payment is verified even if the spreadsheet temporarily fails.
