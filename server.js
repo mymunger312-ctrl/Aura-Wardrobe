@@ -26,6 +26,7 @@ app.use(cors({
 app.use(express.json({ limit: "16mb" }));
 
 const VERIFY_TOKEN = process.env.VERIFY_TOKEN;
+const WEBHOOK_TIMEOUT_MS = 25000;
 
 function getRazorpay() {
   if (!process.env.KEY_ID || !process.env.KEY_SECRET) {
@@ -65,6 +66,22 @@ function normalizeIndianPhone(value) {
   if (digits.length === 12 && digits.startsWith("91")) digits = digits.slice(2);
   if (digits.length === 11 && digits.startsWith("0")) digits = digits.slice(1);
   return /^[6-9]\d{9}$/.test(digits) ? digits : "";
+}
+
+async function postToAppsScript(webhookUrl, payload) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), WEBHOOK_TIMEOUT_MS);
+
+  try {
+    return await fetch(webhookUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      signal: controller.signal
+    });
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function getOrderDetails(body, orderReference, paymentMethod, paymentStatus) {
@@ -119,14 +136,10 @@ async function saveOrderToGoogleSheet(order) {
     throw new Error("Order storage is not configured. Check ORDER_WEBHOOK_URL and ORDER_WEBHOOK_SECRET on Render.");
   }
 
-  const response = await fetch(webhookUrl, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      action: "order",
-      secret: webhookSecret,
-      ...order
-    })
+  const response = await postToAppsScript(webhookUrl, {
+    action: "order",
+    secret: webhookSecret,
+    ...order
   });
 
   const responseText = await response.text();
@@ -184,11 +197,7 @@ app.post("/submit-review", async (req, res) => {
       return jsonError(res, 400, "Order ID is required to submit a review.");
     }
 
-    const scriptResponse = await fetch(webhookUrl, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(reviewPayload)
-    });
+    const scriptResponse = await postToAppsScript(webhookUrl, reviewPayload);
     const responseText = await scriptResponse.text();
     let result;
     try {
@@ -221,7 +230,7 @@ app.post("/create-cod-order", async (req, res) => {
       crypto.randomBytes(3).toString("hex").toUpperCase();
 
     const order = getOrderDetails(
-      req.body,
+      req.body || {},
       orderReference,
       "Cash on Delivery",
       "Pending"
@@ -252,14 +261,15 @@ app.post("/create-cod-order", async (req, res) => {
 // =====================================
 app.post("/create-order", async (req, res) => {
   try {
-    const amountInRupees = Number(req.body.amount);
+    const body = req.body || {};
+    const amountInRupees = Number(body.amount);
 
     if (!Number.isFinite(amountInRupees) || amountInRupees <= 0) {
       return jsonError(res, 400, "Invalid payment amount.");
     }
 
     const razorpay = getRazorpay();
-    const requestedReceipt = String(req.body.receipt || ("aw_" + Date.now()));
+    const requestedReceipt = String(body.receipt || ("aw_" + Date.now()));
     const receipt = requestedReceipt.slice(0, 40);
 
     const order = await razorpay.orders.create({
@@ -267,9 +277,9 @@ app.post("/create-order", async (req, res) => {
       currency: "INR",
       receipt: receipt,
       notes: {
-        product: String(req.body.product || "Aura Wardrobe Product").slice(0, 250),
-        size: String(req.body.selectedSize || "").slice(0, 250),
-        quantity: String(req.body.quantity || 1).slice(0, 20)
+        product: String(body.product || "Aura Wardrobe Product").slice(0, 250),
+        size: String(body.selectedSize || "").slice(0, 250),
+        quantity: String(body.quantity || 1).slice(0, 20)
       }
     });
 
@@ -298,11 +308,12 @@ app.post("/create-order", async (req, res) => {
 // =====================================
 app.post("/verify-payment", async (req, res) => {
   try {
+    const body = req.body || {};
     const {
       razorpay_order_id,
       razorpay_payment_id,
       razorpay_signature
-    } = req.body;
+    } = body;
 
     if (!razorpay_order_id || !razorpay_payment_id || !razorpay_signature) {
       return jsonError(res, 400, "Razorpay payment details are incomplete.");
@@ -326,7 +337,7 @@ app.post("/verify-payment", async (req, res) => {
 
     // Confirm the amount against Razorpay's record, not only the browser value.
     const razorpayOrder = await razorpay.orders.fetch(razorpay_order_id);
-    const expectedAmountInPaise = Math.round(Number(req.body.amount) * 100);
+    const expectedAmountInPaise = Math.round(Number(body.amount) * 100);
 
     if (
       !Number.isFinite(expectedAmountInPaise) ||
@@ -338,8 +349,8 @@ app.post("/verify-payment", async (req, res) => {
     }
 
     const order = getOrderDetails(
-      req.body,
-      req.body.orderReference || razorpay_order_id,
+      body,
+      body.orderReference || razorpay_order_id,
       "UPI/Online Payment",
       "Paid"
     );
