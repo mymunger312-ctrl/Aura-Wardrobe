@@ -35,11 +35,61 @@ function decodeHtml(value) {
     .replace(/&quot;/gi, '"')
     .replace(/&#39;/gi, "'")
     .replace(/&lt;/gi, "<")
-    .replace(/&gt;/gi, ">");
+    .replace(/&gt;/gi, ">")
+    .replace(/&#8377;/gi, "₹")
+    .replace(/&#x0*20b9;/gi, "₹");
+}
+
+function stripHtml(value) {
+  return decodeHtml(String(value || "")
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, " ")
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, " ")
+    .replace(/<[^>]+>/g, " "))
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+// Extract the text inside an element identified by an exact id or a class name.
+function extractElementText(html, attribute, value) {
+  const source = String(html || "");
+  const escapedValue = String(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+  const attributePattern = attribute === "class"
+    ? `\\bclass=["'][^"']*\\b${escapedValue}\\b[^"']*["']`
+    : `\\b${attribute}=["']${escapedValue}["']`;
+
+  const pattern = new RegExp(
+    `<([a-z][a-z0-9]*)\\b(?=[^>]*${attributePattern})[^>]*>([\\s\\S]*?)<\\/\\1>`,
+    "i"
+  );
+
+  const match = source.match(pattern);
+  return match ? stripHtml(match[2]) : "";
+}
+
+function parseMoney(value) {
+  const text = decodeHtml(value).replace(/,/g, "");
+  const match = text.match(/(?:₹|Rs\.?|INR)\s*([0-9]+(?:\.[0-9]{1,2})?)/i) ||
+    text.match(/([0-9]+(?:\.[0-9]{1,2})?)/);
+
+  if (!match || !match[1]) return 0;
+  const amount = Number(match[1]);
+  return Number.isFinite(amount) && amount > 0 ? amount : 0;
 }
 
 function extractPrice(html) {
   const source = String(html || "");
+
+  // Match the exact price field used in your Blogger product-post code first.
+  // Your post uses: <span class="current-price" id="price">₹...</span>
+  const productPriceText =
+    extractElementText(source, "id", "price") ||
+    extractElementText(source, "class", "current-price");
+
+  const productPrice = parseMoney(productPriceText);
+  if (productPrice > 0) return productPrice;
+
+  // Fallback support for other Blogger post price formats.
   const patterns = [
     /<meta\b(?=[^>]*(?:itemprop|property)=["'](?:price|product:price:amount)["'])(?=[^>]*content=["']([\d,.]+)["'])[^>]*>/i,
     /(?:selling\s*price|sale\s*price|offer\s*price)\s*[:\-]?\s*(?:₹|Rs\.?|INR)?\s*([\d,]+(?:\.\d{1,2})?)/i,
@@ -69,6 +119,17 @@ function extractPrice(html) {
 }
 
 function extractImage(entry, html) {
+  // Prefer the first image in the product gallery (.slide) from your post HTML.
+  const firstSlide = String(html || "").match(
+    /<(?:div|figure)\b(?=[^>]*\bclass=["'][^"']*\bslide\b[^"']*["'])[^>]*>([\s\S]*?)<\/(?:div|figure)>/i
+  );
+
+  if (firstSlide) {
+    const slideImage = firstSlide[1].match(/<img\b[^>]*\bsrc=["']([^"']+)["'][^>]*>/i);
+    if (slideImage && slideImage[1]) return decodeHtml(slideImage[1]);
+  }
+
+  // Blogger's first-post-image thumbnail is the next fallback.
   if (entry["media$thumbnail"] && entry["media$thumbnail"].url) {
     return entry["media$thumbnail"].url.replace(/\/s\d+(-c)?\//, "/s1600/");
   }
@@ -123,12 +184,17 @@ async function getBloggerProduct(productURL) {
     (matchedEntry.summary && matchedEntry.summary.$t) ||
     "";
 
+  // Read the same fields used in your supplied Blogger post template.
+  // Fall back to Blogger's post title if .product-title is not present.
+  const bodyTitle = extractElementText(html, "class", "product-title");
+  const bloggerTitle = stripHtml(matchedEntry.title && matchedEntry.title.$t || "");
+
   const product = {
-    title: decodeHtml(matchedEntry.title && matchedEntry.title.$t || "").replace(/<[^>]*>/g, "").trim(),
+    title: bodyTitle || bloggerTitle,
     image: extractImage(matchedEntry, html),
     price: extractPrice(html),
     url: matchedUrl,
-    description: decodeHtml(html.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, "").replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, "").replace(/<[^>]+>/g, " ")).replace(/\s+/g, " ").trim()
+    description: stripHtml(html)
   };
 
   productCache.set(targetPath, { time: Date.now(), product });
@@ -146,7 +212,7 @@ async function calculateAmount(productURL, quantity) {
   return pricePerItem * quantity;
 }
 
-// ✅ FETCH PRODUCT DETAILS DIRECTLY FROM BLOGGER POSTS
+// ✅ FETCH PRODUCT DETAILS DIRECTLY FROM THE MATCHING BLOGGER POST
 app.get("/product-details", async (req, res) => {
   try {
     const product = await getBloggerProduct(req.query.productURL);
