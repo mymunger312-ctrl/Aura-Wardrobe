@@ -1,8 +1,8 @@
 {
-  "name": "aura-wardrobe-secure-backend",
-  "version": "2.0.0",
+  "name": "aura-wardrobe-blogger-backend",
+  "version": "3.0.0",
   "private": true,
-  "description": "Secure Render backend for Aura Wardrobe Blogger e-commerce, Razorpay, Google Apps Script and Supabase",
+  "description": "Aura Wardrobe Render backend - Blogger product feed, Razorpay, private Supabase order storage, Google Sheets order and review APIs",
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
@@ -13,6 +13,7 @@
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.57.0",
+    "cheerio": "1.0.0",
     "cors": "^2.8.5",
     "dotenv": "^16.4.7",
     "express": "^4.21.2",
