@@ -8,7 +8,6 @@ const helmet = require('helmet');
 const rateLimit = require('express-rate-limit');
 const Razorpay = require('razorpay');
 const crypto = require('crypto');
-const admin = require('firebase-admin');
 const { createClient } = require('@supabase/supabase-js');
 
 const app = express();
@@ -27,7 +26,7 @@ const KEY_ID = process.env.KEY_ID;
 const KEY_SECRET = process.env.KEY_SECRET;
 const SUPABASE_URL = process.env.SUPABASE_URL;
 const SUPABASE_SECRET = process.env.SUPABASE_SECRET_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY;
-const FIREBASE_SERVICE_ACCOUNT_JSON = process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
+const FIREBASE_WEB_API_KEY = process.env.FIREBASE_WEB_API_KEY;
 const WHATSAPP_VERIFY_TOKEN = process.env.WHATSAPP_VERIFY_TOKEN || '';
 const WHATSAPP_APP_SECRET = process.env.WHATSAPP_APP_SECRET || '';
 
@@ -39,7 +38,7 @@ const requiredEnv = {
   KEY_SECRET,
   SUPABASE_URL,
   SUPABASE_SECRET_KEY: SUPABASE_SECRET,
-  FIREBASE_SERVICE_ACCOUNT_JSON
+  FIREBASE_WEB_API_KEY
 };
 const missingEnv = Object.entries(requiredEnv).filter(([, value]) => !value).map(([key]) => key);
 if (missingEnv.length) {
@@ -94,21 +93,6 @@ const razorpay = new Razorpay({ key_id: KEY_ID, key_secret: KEY_SECRET });
 const supabase = createClient(SUPABASE_URL, SUPABASE_SECRET, {
   auth: { autoRefreshToken: false, persistSession: false, detectSessionInUrl: false }
 });
-
-let firebaseAuth = null;
-try {
-  const serviceAccount = JSON.parse(FIREBASE_SERVICE_ACCOUNT_JSON);
-  if (serviceAccount.private_key) serviceAccount.private_key = serviceAccount.private_key.replace(/\\n/g, '\n');
-  const projectId = process.env.FIREBASE_PROJECT_ID || serviceAccount.project_id;
-  if (!projectId) throw new Error('FIREBASE_PROJECT_ID is missing from the service account JSON.');
-  if (!admin.apps.length) {
-    admin.initializeApp({ credential: admin.credential.cert({ ...serviceAccount, project_id: projectId }) });
-  }
-  firebaseAuth = admin.auth();
-} catch (error) {
-  console.error('Firebase Admin initialization failed:', error.message);
-  process.exit(1);
-}
 
 const ORDER_HEADERS = [
   'Order ID', 'Name', 'Email ID', 'Phone', 'Pin Code', 'Landmark',
@@ -422,16 +406,68 @@ function safeRequestToken(req) {
   return match ? match[1].trim() : '';
 }
 
+function readJwtPayload(token) {
+  try {
+    const parts = String(token).split('.');
+    if (parts.length !== 3) return null;
+    return JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
+  } catch (_) {
+    return null;
+  }
+}
+
+async function verifyFirebaseIdTokenWithFirebase(token) {
+  // Firebase validates the ID token and returns its account record. No Admin private key is used.
+  const response = await fetch(
+    `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(FIREBASE_WEB_API_KEY)}`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+      body: JSON.stringify({ idToken: token }),
+      signal: AbortSignal.timeout(10000)
+    }
+  );
+  const payload = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    const firebaseCode = String(payload && payload.error && payload.error.message || '');
+    if (/INVALID_ID_TOKEN|TOKEN_EXPIRED|USER_NOT_FOUND|USER_DISABLED/i.test(firebaseCode)) {
+      throw httpError(401, 'Your login session expired. Please log in again.');
+    }
+    console.error('Firebase token lookup failed:', response.status, firebaseCode || 'Unknown Firebase error');
+    throw httpError(503, 'Login verification is temporarily unavailable. Please try again.');
+  }
+
+  const account = Array.isArray(payload.users) ? payload.users[0] : null;
+  const claims = readJwtPayload(token);
+  if (!account || !account.localId || !account.email || !claims || !Number.isFinite(Number(claims.auth_time))) {
+    throw httpError(401, 'Your login session is invalid. Please sign in again.');
+  }
+  if (account.disabled === true) {
+    throw httpError(401, 'This account is disabled. Please contact support.');
+  }
+
+  // Reject tokens issued before Firebase's account token-revocation cutoff.
+  const validSince = Number(account.validSince || 0);
+  if (Number.isFinite(validSince) && Number(claims.auth_time) < validSince) {
+    throw httpError(401, 'Your login session has expired. Please sign in again.');
+  }
+
+  return { uid: String(account.localId), email: String(account.email).toLowerCase() };
+}
+
 async function requireFirebaseUser(req, res, next) {
   try {
     const idToken = safeRequestToken(req);
     if (!idToken) return res.status(401).json({ success: false, error: 'Please sign in again.' });
-    const decoded = await firebaseAuth.verifyIdToken(idToken, true);
-    if (!decoded.email) return res.status(403).json({ success: false, error: 'Your account does not have an email address.' });
-    req.authUser = { uid: decoded.uid, email: String(decoded.email).toLowerCase() };
+    req.authUser = await verifyFirebaseIdTokenWithFirebase(idToken);
     return next();
   } catch (error) {
-    return res.status(401).json({ success: false, error: 'Your login session expired. Please log in again.' });
+    const status = Number(error.status) || 401;
+    if (status >= 500) console.error('Firebase authentication check failed:', error.message);
+    return res.status(status).json({
+      success: false,
+      error: status === 503 ? 'Login verification is temporarily unavailable. Please try again.' : (error.message || 'Your login session expired. Please log in again.')
+    });
   }
 }
 
