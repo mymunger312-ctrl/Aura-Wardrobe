@@ -26,7 +26,6 @@ app.use(cors({
 app.use(express.json({ limit: "16mb" }));
 
 const VERIFY_TOKEN = process.env.VERIFY_TOKEN;
-const WEBHOOK_TIMEOUT_MS = 25000;
 
 function getRazorpay() {
   if (!process.env.KEY_ID || !process.env.KEY_SECRET) {
@@ -45,8 +44,7 @@ function jsonError(res, status, message) {
   return res.status(status).json({ success: false, error: message });
 }
 
-// Treat missing values and the literal strings "undefined"/"null" as empty.
-// This prevents bad checkoutData values from being written into Google Sheets.
+// Treat missing values and literal "undefined"/"null" strings as empty.
 function cleanText(value, fallback = "") {
   if (value === undefined || value === null) return fallback;
   const text = String(value).trim();
@@ -60,7 +58,8 @@ function cleanNumber(value, fallback = 0) {
   return Number.isFinite(number) ? number : fallback;
 }
 
-// Store only the 10-digit Indian mobile number. Never add +91 in Google Sheets.
+// Store only a valid 10-digit Indian mobile number. An omitted/invalid optional
+// number is returned as an empty string and is saved as a blank Phone cell.
 function normalizeIndianPhone(value) {
   let digits = cleanText(value).replace(/\D/g, "");
   if (digits.length === 12 && digits.startsWith("91")) digits = digits.slice(2);
@@ -68,28 +67,12 @@ function normalizeIndianPhone(value) {
   return /^[6-9]\d{9}$/.test(digits) ? digits : "";
 }
 
-async function postToAppsScript(webhookUrl, payload) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), WEBHOOK_TIMEOUT_MS);
-
-  try {
-    return await fetch(webhookUrl, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-      signal: controller.signal
-    });
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
+// These fields are passed to Apps Script and written in the exact 24-column
+// order configured in the Google Sheet / Apps Script file.
 function getOrderDetails(body, orderReference, paymentMethod, paymentStatus) {
   const amount = cleanNumber(body.amount, 0);
   const quantity = Math.max(1, Math.floor(cleanNumber(body.quantity, 1)));
 
-  // Keep the order itself savable even when an individual optional/customer field
-  // is missing or malformed. The sheet writer handles each column independently.
   if (!Number.isFinite(amount) || amount <= 0) {
     const error = new Error("The order amount is missing or invalid.");
     error.statusCode = 400;
@@ -104,11 +87,11 @@ function getOrderDetails(body, orderReference, paymentMethod, paymentStatus) {
     orderReference: cleanText(orderReference),
     name: cleanText(body.name) || cleanText(body.Name),
     email: cleanText(body.email) || cleanText(body["Email ID"]),
-    // Accept the common checkout field variants while storing a normalized 10-digit number.
+    // Mobile is optional. Keep the stored value to 10 digits, without +91.
     phone: normalizeIndianPhone(body.phone) || normalizeIndianPhone(body.Phone) || normalizeIndianPhone(body.mobile) || normalizeIndianPhone(body.mobileNumber),
     pin: cleanText(body.pin) || cleanText(body.pincode) || cleanText(body["Pin Code"]),
     landmark: cleanText(body.landmark) || cleanText(body.Landmark),
-    house: cleanText(body.house) || cleanText(body["House No /Apartment No / Street No"]) || cleanText(body["House No /Apartment No /Street No"]),
+    house: cleanText(body.house) || cleanText(body["House No /Apartment No /Street No"]) || cleanText(body["House No /Apartment No / Street No"]),
     address: cleanText(body.address) || cleanText(body.Address),
     product: cleanText(body.product) || cleanText(body.productName) || cleanText(body.productTitle) || cleanText(body.title) || cleanText(body["Product Title"]) || "Aura Wardrobe Product",
     price: cleanNumber(body.price, unitPrice),
@@ -136,10 +119,14 @@ async function saveOrderToGoogleSheet(order) {
     throw new Error("Order storage is not configured. Check ORDER_WEBHOOK_URL and ORDER_WEBHOOK_SECRET on Render.");
   }
 
-  const response = await postToAppsScript(webhookUrl, {
-    action: "order",
-    secret: webhookSecret,
-    ...order
+  const response = await fetch(webhookUrl, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      action: "order",
+      secret: webhookSecret,
+      ...order
+    })
   });
 
   const responseText = await response.text();
@@ -148,7 +135,6 @@ async function saveOrderToGoogleSheet(order) {
   try {
     result = JSON.parse(responseText);
   } catch (error) {
-    // Supports the old Apps Script response text "Success" as well.
     if (responseText.trim().toLowerCase() === "success") {
       result = { status: "success" };
     } else {
@@ -164,14 +150,13 @@ async function saveOrderToGoogleSheet(order) {
   return result;
 }
 
-// Simple Render health check. Open /health in a browser to confirm the server is running.
+// Render health check.
 app.get("/health", (req, res) => {
   res.json({ success: true, service: "Aura Wardrobe backend" });
 });
 
 // =====================================
 // REVIEW SUBMISSION: secure proxy to Google Apps Script
-// The Drive folder ID stays in Apps Script and is never sent to the browser.
 // =====================================
 app.post("/submit-review", async (req, res) => {
   try {
@@ -197,7 +182,11 @@ app.post("/submit-review", async (req, res) => {
       return jsonError(res, 400, "Order ID is required to submit a review.");
     }
 
-    const scriptResponse = await postToAppsScript(webhookUrl, reviewPayload);
+    const scriptResponse = await fetch(webhookUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(reviewPayload)
+    });
     const responseText = await scriptResponse.text();
     let result;
     try {
@@ -230,7 +219,7 @@ app.post("/create-cod-order", async (req, res) => {
       crypto.randomBytes(3).toString("hex").toUpperCase();
 
     const order = getOrderDetails(
-      req.body || {},
+      req.body,
       orderReference,
       "Cash on Delivery",
       "Pending"
@@ -261,15 +250,14 @@ app.post("/create-cod-order", async (req, res) => {
 // =====================================
 app.post("/create-order", async (req, res) => {
   try {
-    const body = req.body || {};
-    const amountInRupees = Number(body.amount);
+    const amountInRupees = Number(req.body.amount);
 
     if (!Number.isFinite(amountInRupees) || amountInRupees <= 0) {
       return jsonError(res, 400, "Invalid payment amount.");
     }
 
     const razorpay = getRazorpay();
-    const requestedReceipt = String(body.receipt || ("aw_" + Date.now()));
+    const requestedReceipt = String(req.body.receipt || ("aw_" + Date.now()));
     const receipt = requestedReceipt.slice(0, 40);
 
     const order = await razorpay.orders.create({
@@ -277,13 +265,12 @@ app.post("/create-order", async (req, res) => {
       currency: "INR",
       receipt: receipt,
       notes: {
-        product: String(body.product || "Aura Wardrobe Product").slice(0, 250),
-        size: String(body.selectedSize || "").slice(0, 250),
-        quantity: String(body.quantity || 1).slice(0, 20)
+        product: String(req.body.product || "Aura Wardrobe Product").slice(0, 250),
+        size: String(req.body.selectedSize || "").slice(0, 250),
+        quantity: String(req.body.quantity || 1).slice(0, 20)
       }
     });
 
-    // This is the response format expected by the checkout page.
     return res.json({
       success: true,
       orderId: order.id,
@@ -308,12 +295,11 @@ app.post("/create-order", async (req, res) => {
 // =====================================
 app.post("/verify-payment", async (req, res) => {
   try {
-    const body = req.body || {};
     const {
       razorpay_order_id,
       razorpay_payment_id,
       razorpay_signature
-    } = body;
+    } = req.body;
 
     if (!razorpay_order_id || !razorpay_payment_id || !razorpay_signature) {
       return jsonError(res, 400, "Razorpay payment details are incomplete.");
@@ -337,7 +323,7 @@ app.post("/verify-payment", async (req, res) => {
 
     // Confirm the amount against Razorpay's record, not only the browser value.
     const razorpayOrder = await razorpay.orders.fetch(razorpay_order_id);
-    const expectedAmountInPaise = Math.round(Number(body.amount) * 100);
+    const expectedAmountInPaise = Math.round(Number(req.body.amount) * 100);
 
     if (
       !Number.isFinite(expectedAmountInPaise) ||
@@ -349,8 +335,8 @@ app.post("/verify-payment", async (req, res) => {
     }
 
     const order = getOrderDetails(
-      body,
-      body.orderReference || razorpay_order_id,
+      req.body,
+      req.body.orderReference || razorpay_order_id,
       "UPI/Online Payment",
       "Paid"
     );
@@ -367,8 +353,8 @@ app.post("/verify-payment", async (req, res) => {
         failedColumns: sheetResult && Array.isArray(sheetResult.failedColumns) ? sheetResult.failedColumns : []
       });
     } catch (saveError) {
-      // Payment is verified even if the spreadsheet temporarily fails.
-      // Do not tell the customer to pay again.
+      // Payment stays verified even if the spreadsheet is temporarily unavailable.
+      // Never ask the customer to pay again for this already-verified payment.
       console.error("Verified payment, but Google Sheets save failed:", saveError);
       return res.json({
         success: true,
