@@ -2,21 +2,22 @@
   "name": "aura-wardrobe-secure-backend",
   "version": "2.0.0",
   "private": true,
-  "description": "Aura Wardrobe secure backend for Razorpay, Google Sheets and private Supabase order backup",
+  "description": "Secure Render backend for Aura Wardrobe Blogger e-commerce, Razorpay, Google Apps Script and Supabase",
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
     "check": "node --check server.js"
   },
   "engines": {
-    "node": ">=20"
+    "node": ">=20.0.0"
   },
   "dependencies": {
-    "@supabase/supabase-js": "^2.89.0",
+    "@supabase/supabase-js": "^2.57.0",
     "cors": "^2.8.5",
+    "dotenv": "^16.4.7",
     "express": "^4.21.2",
-    "express-rate-limit": "^8.2.1",
-    "firebase-admin": "^13.6.0",
+    "express-rate-limit": "^7.5.0",
+    "firebase-admin": "^13.5.0",
     "helmet": "^8.1.0",
     "razorpay": "^2.9.6"
   }
