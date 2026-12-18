@@ -1,408 +1,221 @@
-const express = require("express");
-const Razorpay = require("razorpay");
-const crypto = require("crypto");
-const cors = require("cors");
+import express from "express";
+import Razorpay from "razorpay";
+import crypto from "crypto";
+import fetch from "node-fetch";
+import cors from "cors";
+import dotenv from "dotenv";
+dotenv.config();
 
 const app = express();
+app.use(cors());
+app.use(express.json());
 
-app.set("trust proxy", 1);
+// RAZORPAY
+const razorpay = new Razorpay({
+  key_id: process.env.RAZORPAY_KEY_ID,
+  key_secret: process.env.RAZORPAY_KEY_SECRET
+});
 
-const allowedOrigins = [
-  "https://aurawardrobe.blogspot.com",
-  "https://aurawardrobe.in",
-  "https://www.aurawardrobe.in"
-];
+// ---------------- FETCH PRODUCT ----------------
+async function getProduct(url){
+  const sheet = await (await fetch("https://opensheet.elk.sh/1WI87R6lN_IJPy36_-FjRx4ZE8dATxtZHaV0rwIMSve4/Sheet1")).json();
 
-app.use(cors({
-  origin: function (origin, callback) {
-    if (!origin || allowedOrigins.includes(origin)) {
-      return callback(null, true);
-    }
-    return callback(new Error("CORS blocked: " + origin));
-  },
-  credentials: true
-}));
+  return sheet.find(p =>
+    (p.Link || "").trim().split("?")[0] === url.trim().split("?")[0]
+  );
+}
 
-app.use(express.json({ limit: "16mb" }));
+// ---------------- GET PRICE ----------------
+function getPrice(product,size){
+  let sizes = (product.Size || "").toLowerCase().split(",");
+  let prices = (product.Price || "").split(",");
 
-const VERIFY_TOKEN = process.env.VERIFY_TOKEN;
+  let i = sizes.indexOf(size);
+  return i>=0 ? parseInt(prices[i]) : null;
+}
 
-function getRazorpay() {
-  if (!process.env.KEY_ID || !process.env.KEY_SECRET) {
-    const error = new Error("Razorpay is not configured. Check KEY_ID and KEY_SECRET on Render.");
-    error.statusCode = 503;
-    throw error;
-  }
+// ---------------- DISCOUNT ----------------
+function calc(price,qty){
+  let t = price * qty;
+  if(qty==2) t *= 0.95;
+  if(qty==3) t *= 0.93;
+  return Math.round(t);
+}
 
-  return new Razorpay({
-    key_id: process.env.KEY_ID,
-    key_secret: process.env.KEY_SECRET
+// 🔥 NEW: PER PIECE DISCOUNT CALCULATOR
+function perPiece(final, qty){
+  return Math.round(final / qty);
+}
+
+// ---------------- CREATE ORDER (ONLINE) ----------------
+app.post("/create-order", async(req,res)=>{
+  let {productURL,selectedSize,quantity}=req.body;
+
+  let product = await getProduct(productURL);
+  if(!product) return res.json({error:"Product not found"});
+
+  let price = getPrice(product,selectedSize);
+  if(!price) return res.json({error:"Invalid size"});
+
+  let final = calc(price,quantity);
+
+  let order = await razorpay.orders.create({
+    amount: final*100,
+    currency:"INR"
   });
-}
 
-function jsonError(res, status, message) {
-  return res.status(status).json({ success: false, error: message });
-}
+  res.json({
+    success:true,
+    orderId:order.id,
+    amountInPaise:final*100
+  });
+});
 
-// Treat missing values and literal "undefined"/"null" strings as empty.
-function cleanText(value, fallback = "") {
-  if (value === undefined || value === null) return fallback;
-  const text = String(value).trim();
-  if (!text || /^(undefined|undefine|null)$/i.test(text)) return fallback;
-  return text;
-}
+// ---------------- VERIFY PAYMENT ----------------
+app.post("/verify-payment", async(req,res)=>{
 
-function cleanNumber(value, fallback = 0) {
-  if (value === undefined || value === null || value === "") return fallback;
-  const number = Number(value);
-  return Number.isFinite(number) ? number : fallback;
-}
-
-// Store only a valid 10-digit Indian mobile number. An omitted/invalid optional
-// number is returned as an empty string and is saved as a blank Phone cell.
-function normalizeIndianPhone(value) {
-  let digits = cleanText(value).replace(/\D/g, "");
-  if (digits.length === 12 && digits.startsWith("91")) digits = digits.slice(2);
-  if (digits.length === 11 && digits.startsWith("0")) digits = digits.slice(1);
-  return /^[6-9]\d{9}$/.test(digits) ? digits : "";
-}
-
-// These fields are passed to Apps Script and written in the exact 24-column
-// order configured in the Google Sheet / Apps Script file.
-function getOrderDetails(body, orderReference, paymentMethod, paymentStatus) {
-  const amount = cleanNumber(body.amount, 0);
-  const quantity = Math.max(1, Math.floor(cleanNumber(body.quantity, 1)));
-
-  if (!Number.isFinite(amount) || amount <= 0) {
-    const error = new Error("The order amount is missing or invalid.");
-    error.statusCode = 400;
-    throw error;
-  }
-
-  const unitPrice = cleanNumber(body.perPiecePrice, cleanNumber(body.price, 0));
-  const basePrice = cleanNumber(body.basePrice, cleanNumber(body.price, unitPrice));
-  const requestedTotal = cleanNumber(body.totalPrice, amount);
-
-  return {
-    orderReference: cleanText(orderReference),
-    name: cleanText(body.name) || cleanText(body.Name),
-    email: cleanText(body.email) || cleanText(body["Email ID"]),
-    // Mobile is optional. Keep the stored value to 10 digits, without +91.
-    phone: normalizeIndianPhone(body.phone) || normalizeIndianPhone(body.Phone) || normalizeIndianPhone(body.mobile) || normalizeIndianPhone(body.mobileNumber),
-    pin: cleanText(body.pin) || cleanText(body.pincode) || cleanText(body["Pin Code"]),
-    landmark: cleanText(body.landmark) || cleanText(body.Landmark),
-    house: cleanText(body.house) || cleanText(body["House No /Apartment No /Street No"]) || cleanText(body["House No /Apartment No / Street No"]),
-    address: cleanText(body.address) || cleanText(body.Address),
-    product: cleanText(body.product) || cleanText(body.productName) || cleanText(body.productTitle) || cleanText(body.title) || cleanText(body["Product Title"]) || "Aura Wardrobe Product",
-    price: cleanNumber(body.price, unitPrice),
-    basePrice,
-    perPiecePrice: unitPrice,
-    totalPrice: requestedTotal,
-    amount,
-    selectedSize: cleanText(body.selectedSize) || cleanText(body.size) || cleanText(body.Size),
+  let {
+    razorpay_order_id,
+    razorpay_payment_id,
+    razorpay_signature,
+    productURL,
+    selectedSize,
     quantity,
-    image: cleanText(body.image) || cleanText(body.productImage) || cleanText(body["Product Image"]),
-    productURL: cleanText(body.productURL) || cleanText(body.productUrl) || cleanText(body.url) || cleanText(body["Product URL"]),
-    orderStatus: "Pending",
-    paymentStatus,
-    paymentMethod,
-    razorpay_order_id: cleanText(body.razorpay_order_id),
-    razorpay_payment_id: cleanText(body.razorpay_payment_id)
-  };
-}
+    name,
+    email,
+    phone,
+    pin,
+    landmark,
+    house,
+    address,
+    product:productName,
+    image
+  } = req.body;
 
-async function saveOrderToGoogleSheet(order) {
-  const webhookUrl = process.env.ORDER_WEBHOOK_URL;
-  const webhookSecret = process.env.ORDER_WEBHOOK_SECRET;
+  let body = razorpay_order_id+"|"+razorpay_payment_id;
 
-  if (!webhookUrl || !webhookSecret) {
-    throw new Error("Order storage is not configured. Check ORDER_WEBHOOK_URL and ORDER_WEBHOOK_SECRET on Render.");
+  let expected = crypto.createHmac("sha256",process.env.RAZORPAY_KEY_SECRET)
+  .update(body).digest("hex");
+
+  if(expected !== razorpay_signature){
+    return res.json({success:false});
   }
 
-  const response = await fetch(webhookUrl, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      action: "order",
-      secret: webhookSecret,
-      ...order
+  let product = await getProduct(productURL);
+  let price = getPrice(product,selectedSize);
+  let final = calc(price,quantity);
+
+  let order = await razorpay.orders.fetch(razorpay_order_id);
+
+  if(order.amount !== final*100){
+    return res.json({success:false});
+  }
+
+  // 🔥 CALCULATE DISCOUNTED PER PIECE
+  let discountedPerPiece = perPiece(final, quantity);
+
+  // SAVE ORDER
+  await fetch("https://script.google.com/macros/s/AKfycbx5ObJYnKZ0-CZMj8s65NMM5plyl4Zb151IH9kpz97YpigWh3mXSzCKtwS4KiFsFXkM/exec",{
+    method:"POST",
+    headers:{ "Content-Type":"application/json" },
+    body:JSON.stringify({
+      "Order ID":"AW"+Date.now(),
+      "Name":name,
+      "Email ID":email,
+      "Phone":phone,
+      "Pin Code":pin,
+      "Landmark":landmark,
+      "House No /Apartment No /Street No":house,
+      "Address":address,
+      "Product Title":productName,
+      "Product Image":image,
+      "Product URL":productURL,
+      "Size":selectedSize,
+      "Quantity":quantity,
+
+      // 🔥 FIXED VALUES
+      "Price":discountedPerPiece,
+      "Base Price":price,
+      "Per Piece Price":discountedPerPiece,
+      "Total Price":final,
+
+      "Payment Status":"Paid",
+      "Payment Method":"Online"
     })
   });
 
-  const responseText = await response.text();
-  let result;
-
-  try {
-    result = JSON.parse(responseText);
-  } catch (error) {
-    if (responseText.trim().toLowerCase() === "success") {
-      result = { status: "success" };
-    } else {
-      throw new Error("Google Sheets returned an unexpected response: " + responseText.slice(0, 250));
-    }
-  }
-
-  if (!response.ok || !result || !["success", "duplicate"].includes(result.status)) {
-    const detail = result && result.message ? result.message : responseText.slice(0, 250);
-    throw new Error("Google Sheets could not save the order: " + detail);
-  }
-
-  return result;
-}
-
-// Render health check.
-app.get("/health", (req, res) => {
-  res.json({ success: true, service: "Aura Wardrobe backend" });
+  res.json({success:true});
 });
 
-// =====================================
-// REVIEW SUBMISSION: secure proxy to Google Apps Script
-// =====================================
-app.post("/submit-review", async (req, res) => {
-  try {
-    const webhookUrl = process.env.ORDER_WEBHOOK_URL;
-    const webhookSecret = process.env.ORDER_WEBHOOK_SECRET;
-    if (!webhookUrl || !webhookSecret) {
-      return jsonError(res, 503, "Review storage is not configured on Render.");
-    }
+// ---------------- COD ORDER (FULLY SECURE) ----------------
+app.post("/create-cod-order", async(req,res)=>{
 
-    const body = req.body || {};
-    const imageData = cleanText(body.image || body.Image || body.imageData || body.imageDataUrl);
-    const reviewPayload = {
-      action: "review",
-      secret: webhookSecret,
-      "Order ID": cleanText(body.orderId || body["Order ID"]),
-      "Product URL": cleanText(body.productURL || body["Product URL"]),
-      "Rating": cleanText(body.rating || body.Rating),
-      "Review": cleanText(body.review || body.Review),
-      "Image": imageData
-    };
+  try{
 
-    if (!reviewPayload["Order ID"]) {
-      return jsonError(res, 400, "Order ID is required to submit a review.");
-    }
-
-    const scriptResponse = await fetch(webhookUrl, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(reviewPayload)
-    });
-    const responseText = await scriptResponse.text();
-    let result;
-    try {
-      result = JSON.parse(responseText);
-    } catch (parseError) {
-      throw new Error("Google Apps Script returned an unexpected review response: " + responseText.slice(0, 200));
-    }
-
-    if (!scriptResponse.ok || !result || !["success", "duplicate"].includes(result.status)) {
-      throw new Error(result && result.message ? result.message : "Google Apps Script could not save the review.");
-    }
-
-    return res.json({
-      success: result.status === "success",
-      duplicate: result.status === "duplicate",
-      imageUrl: cleanText(result.imageUrl)
-    });
-  } catch (err) {
-    console.error("Review Submission Error:", err);
-    return jsonError(res, 502, err.message || "Review could not be submitted. Please try again.");
-  }
-});
-
-// =====================================
-// COD ORDER: SAVE DIRECTLY TO GOOGLE SHEETS
-// =====================================
-app.post("/create-cod-order", async (req, res) => {
-  try {
-    const orderReference = "AW-" + Date.now().toString(36).toUpperCase() + "-" +
-      crypto.randomBytes(3).toString("hex").toUpperCase();
-
-    const order = getOrderDetails(
-      req.body,
-      orderReference,
-      "Cash on Delivery",
-      "Pending"
-    );
-
-    const sheetResult = await saveOrderToGoogleSheet(order);
-
-    return res.json({
-      success: true,
-      orderReference: orderReference,
-      partialSave: Boolean(sheetResult && sheetResult.partial),
-      failedColumns: sheetResult && Array.isArray(sheetResult.failedColumns) ? sheetResult.failedColumns : []
-    });
-  } catch (err) {
-    console.error("COD Order Error:", err);
-    return jsonError(
-      res,
-      err.statusCode || 502,
-      err.statusCode === 400
-        ? err.message
-        : "COD order could not be saved. Check the Render logs and Google Apps Script deployment/settings."
-    );
-  }
-});
-
-// =====================================
-// RAZORPAY CREATE ORDER
-// =====================================
-app.post("/create-order", async (req, res) => {
-  try {
-    const amountInRupees = Number(req.body.amount);
-
-    if (!Number.isFinite(amountInRupees) || amountInRupees <= 0) {
-      return jsonError(res, 400, "Invalid payment amount.");
-    }
-
-    const razorpay = getRazorpay();
-    const requestedReceipt = String(req.body.receipt || ("aw_" + Date.now()));
-    const receipt = requestedReceipt.slice(0, 40);
-
-    const order = await razorpay.orders.create({
-      amount: Math.round(amountInRupees * 100),
-      currency: "INR",
-      receipt: receipt,
-      notes: {
-        product: String(req.body.product || "Aura Wardrobe Product").slice(0, 250),
-        size: String(req.body.selectedSize || "").slice(0, 250),
-        quantity: String(req.body.quantity || 1).slice(0, 20)
-      }
-    });
-
-    return res.json({
-      success: true,
-      orderId: order.id,
-      amountInPaise: order.amount,
-      currency: order.currency,
-      keyId: process.env.KEY_ID
-    });
-  } catch (err) {
-    console.error("Razorpay Create Order Error:", err);
-    return jsonError(
-      res,
-      err.statusCode || 500,
-      err.statusCode === 503
-        ? err.message
-        : "Unable to create the Razorpay payment order. Check the Razorpay keys and Render logs."
-    );
-  }
-});
-
-// =====================================
-// RAZORPAY PAYMENT VERIFICATION + SAVE ORDER
-// =====================================
-app.post("/verify-payment", async (req, res) => {
-  try {
-    const {
-      razorpay_order_id,
-      razorpay_payment_id,
-      razorpay_signature
+    let {
+      productURL,
+      selectedSize,
+      quantity,
+      name,
+      email,
+      phone,
+      pin,
+      landmark,
+      house,
+      address,
+      product:productName,
+      image
     } = req.body;
 
-    if (!razorpay_order_id || !razorpay_payment_id || !razorpay_signature) {
-      return jsonError(res, 400, "Razorpay payment details are incomplete.");
-    }
+    let product = await getProduct(productURL);
+    if(!product) return res.json({success:false});
 
-    const razorpay = getRazorpay();
-    const generatedSignature = crypto
-      .createHmac("sha256", process.env.KEY_SECRET)
-      .update(razorpay_order_id + "|" + razorpay_payment_id)
-      .digest("hex");
+    let price = getPrice(product,selectedSize);
+    if(!price) return res.json({success:false});
 
-    const expected = Buffer.from(generatedSignature, "hex");
-    const received = Buffer.from(String(razorpay_signature), "hex");
+    let finalWithoutCOD = calc(price,quantity);
+    let final = finalWithoutCOD + 100;
 
-    const isValid = expected.length === received.length &&
-      expected.length > 0 && crypto.timingSafeEqual(expected, received);
+    // 🔥 PER PIECE DISCOUNT
+    let discountedPerPiece = perPiece(finalWithoutCOD, quantity);
 
-    if (!isValid) {
-      return jsonError(res, 400, "Payment signature verification failed.");
-    }
+    await fetch("https://script.google.com/macros/s/AKfycbx5ObJYnKZ0-CZMj8s65NMM5plyl4Zb151IH9kpz97YpigWh3mXSzCKtwS4KiFsFXkM/exec",{
+      method:"POST",
+      headers:{ "Content-Type":"application/json" },
+      body:JSON.stringify({
+        "Order ID":"AW"+Date.now(),
+        "Name":name,
+        "Email ID":email,
+        "Phone":phone,
+        "Pin Code":pin,
+        "Landmark":landmark,
+        "House No /Apartment No /Street No":house,
+        "Address":address,
+        "Product Title":productName,
+        "Product Image":image,
+        "Product URL":productURL,
+        "Size":selectedSize,
+        "Quantity":quantity,
 
-    // Confirm the amount against Razorpay's record, not only the browser value.
-    const razorpayOrder = await razorpay.orders.fetch(razorpay_order_id);
-    const expectedAmountInPaise = Math.round(Number(req.body.amount) * 100);
+        // 🔥 FIXED VALUES
+        "Price":discountedPerPiece,
+        "Base Price":price,
+        "Per Piece Price":discountedPerPiece,
+        "Total Price":final,
 
-    if (
-      !Number.isFinite(expectedAmountInPaise) ||
-      expectedAmountInPaise <= 0 ||
-      Number(razorpayOrder.amount) !== expectedAmountInPaise ||
-      razorpayOrder.currency !== "INR"
-    ) {
-      return jsonError(res, 400, "The payment amount does not match the Razorpay order.");
-    }
+        "Payment Status":"COD",
+        "Payment Method":"COD"
+      })
+    });
 
-    const order = getOrderDetails(
-      req.body,
-      req.body.orderReference || razorpay_order_id,
-      "UPI/Online Payment",
-      "Paid"
-    );
-    order.razorpay_order_id = razorpay_order_id;
-    order.razorpay_payment_id = razorpay_payment_id;
+    return res.json({success:true});
 
-    try {
-      const sheetResult = await saveOrderToGoogleSheet(order);
-      return res.json({
-        success: true,
-        orderSaved: true,
-        orderReference: order.orderReference,
-        partialSave: Boolean(sheetResult && sheetResult.partial),
-        failedColumns: sheetResult && Array.isArray(sheetResult.failedColumns) ? sheetResult.failedColumns : []
-      });
-    } catch (saveError) {
-      // Payment stays verified even if the spreadsheet is temporarily unavailable.
-      // Never ask the customer to pay again for this already-verified payment.
-      console.error("Verified payment, but Google Sheets save failed:", saveError);
-      return res.json({
-        success: true,
-        orderSaved: false,
-        orderReference: order.orderReference,
-        error: "Payment verified, but order registration could not be confirmed. Contact support with your payment ID."
-      });
-    }
-  } catch (err) {
-    console.error("Payment Verification Error:", err);
-    return jsonError(
-      res,
-      err.statusCode || 500,
-      err.statusCode === 503
-        ? err.message
-        : "Payment verification could not be completed. Please contact support before trying another payment."
-    );
-  }
-});
-
-// =====================================
-// WEBHOOK VERIFICATION
-// =====================================
-app.get("/webhook", (req, res) => {
-  const mode = req.query["hub.mode"];
-  const token = req.query["hub.verify_token"];
-  const challenge = req.query["hub.challenge"];
-
-  if (mode === "subscribe" && VERIFY_TOKEN && token === VERIFY_TOKEN) {
-    console.log("Webhook verified successfully");
-    return res.status(200).send(challenge);
+  }catch(e){
+    console.log("COD ERROR", e);
+    return res.json({success:false});
   }
 
-  return res.sendStatus(403);
 });
 
-// =====================================
-// WEBHOOK RECEIVE MESSAGES
-// =====================================
-app.post("/webhook", (req, res) => {
-  console.log("Message received:", req.body);
-  res.sendStatus(200);
-});
-
-// =====================================
-// START SERVER
-// =====================================
-const PORT = process.env.PORT || 3000;
-app.listen(PORT, () => {
-  console.log(`Server running on port ${PORT}`);
-});
+app.get("/", (req,res)=>res.send("Server running"));
+app.listen(process.env.PORT||5000);
