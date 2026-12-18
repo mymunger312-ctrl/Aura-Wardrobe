@@ -1,120 +1,148 @@
 'use strict';
 
+require('dotenv').config();
+
 const express = require('express');
-const Razorpay = require('razorpay');
 const cors = require('cors');
 const helmet = require('helmet');
 const rateLimit = require('express-rate-limit');
+const Razorpay = require('razorpay');
 const crypto = require('crypto');
 const admin = require('firebase-admin');
 const { createClient } = require('@supabase/supabase-js');
 
 const app = express();
-app.disable('x-powered-by');
 app.set('trust proxy', 1); // Render sits behind a proxy.
 
-const PORT = Number(process.env.PORT || 10000);
-const ORDER_SHEET_URL = process.env.ORDER_SCRIPT_URL || '';
-const ORDER_SCRIPT_SECRET = process.env.ORDER_SCRIPT_SECRET || '';
-const PRODUCT_SCRIPT_URL = process.env.PRODUCTS_SCRIPT_URL || '';
-const COD_FEE_RUPEES = Number(process.env.COD_FEE_RUPEES || 100);
+const PORT = Number(process.env.PORT || 3000);
+const COD_FEE_INR = money(process.env.COD_FEE_INR || '100');
+if (!Number.isFinite(COD_FEE_INR) || COD_FEE_INR < 0) {
+  console.error('COD_FEE_INR must be a valid non-negative number.');
+  process.exit(1);
+}
+const PRODUCT_SCRIPT_URL = process.env.PRODUCT_APPS_SCRIPT_URL;
+const ORDER_SCRIPT_URL = process.env.ORDER_APPS_SCRIPT_URL;
+const APPS_SCRIPT_API_SECRET = process.env.APPS_SCRIPT_API_SECRET;
+const KEY_ID = process.env.KEY_ID;
+const KEY_SECRET = process.env.KEY_SECRET;
+const SUPABASE_URL = process.env.SUPABASE_URL;
+const SUPABASE_SECRET = process.env.SUPABASE_SECRET_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY;
+const FIREBASE_SERVICE_ACCOUNT_JSON = process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
+const WHATSAPP_VERIFY_TOKEN = process.env.WHATSAPP_VERIFY_TOKEN || '';
+const WHATSAPP_APP_SECRET = process.env.WHATSAPP_APP_SECRET || '';
 
-const requiredForCheckout = ['KEY_ID', 'KEY_SECRET'];
-const missingCheckoutEnv = requiredForCheckout.filter((name) => !process.env[name]);
-const razorpay = missingCheckoutEnv.length
-  ? null
-  : new Razorpay({ key_id: process.env.KEY_ID, key_secret: process.env.KEY_SECRET });
+const requiredEnv = {
+  PRODUCT_APPS_SCRIPT_URL: PRODUCT_SCRIPT_URL,
+  ORDER_APPS_SCRIPT_URL: ORDER_SCRIPT_URL,
+  APPS_SCRIPT_API_SECRET,
+  KEY_ID,
+  KEY_SECRET,
+  SUPABASE_URL,
+  SUPABASE_SECRET_KEY: SUPABASE_SECRET,
+  FIREBASE_SERVICE_ACCOUNT_JSON
+};
+const missingEnv = Object.entries(requiredEnv).filter(([, value]) => !value).map(([key]) => key);
+if (missingEnv.length) {
+  console.error('Missing required Render environment variables:', missingEnv.join(', '));
+  process.exit(1);
+}
 
-const supabaseKey = process.env.SUPABASE_SECRET_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY || '';
-const supabase = (process.env.SUPABASE_URL && supabaseKey)
-  ? createClient(process.env.SUPABASE_URL, supabaseKey, {
-      auth: { autoRefreshToken: false, persistSession: false, detectSessionInUrl: false }
-    })
-  : null;
-const SUPABASE_TABLE = process.env.SUPABASE_TABLE || 'aura_orders_private';
+const allowedOrigins = String(process.env.ALLOWED_ORIGINS || 'https://aurawardrobe.blogspot.com')
+  .split(',').map(value => value.trim()).filter(Boolean);
 
-const allowedOrigins = (process.env.CORS_ORIGINS || 'https://aurawardrobe.blogspot.com')
-  .split(',').map((value) => value.trim()).filter(Boolean);
-
-app.use(helmet({ crossOriginResourcePolicy: false }));
+app.use(helmet({ crossOriginResourcePolicy: { policy: 'cross-origin' } }));
 app.use(cors({
   origin(origin, callback) {
-    // Non-browser callers (Render-to-Apps-Script) have no Origin header.
+    // Requests without an Origin header are server-to-server/health checks.
     if (!origin || allowedOrigins.includes(origin)) return callback(null, true);
-    const error = new Error('Origin not allowed by CORS');
-    error.status = 403;
-    return callback(error);
+    return callback(new Error('Origin not allowed'));
   },
   methods: ['GET', 'POST', 'OPTIONS'],
-  allowedHeaders: ['Content-Type', 'Authorization'],
-  credentials: false,
+  allowedHeaders: ['Content-Type', 'Authorization', 'Idempotency-Key'],
   maxAge: 600
 }));
 app.use(express.json({
   limit: '15mb',
-  verify(req, res, buffer) {
-    // Needed for validating Meta's X-Hub-Signature-256 webhook signature.
+  verify(req, _res, buffer) {
     if (req.path === '/webhook') req.rawBody = Buffer.from(buffer);
   }
 }));
 
-const generalLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  limit: 180,
+const publicLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  limit: 90,
   standardHeaders: 'draft-8',
   legacyHeaders: false,
-  message: { success: false, error: 'Too many requests. Please try again later.' }
-});
-const paymentLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  limit: 25,
-  standardHeaders: 'draft-8',
-  legacyHeaders: false,
-  message: { success: false, error: 'Too many payment requests. Please try again later.' }
+  message: { success: false, error: 'Too many requests. Please try again shortly.' }
 });
 const orderLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  limit: 45,
+  limit: 12,
   standardHeaders: 'draft-8',
   legacyHeaders: false,
-  message: { success: false, error: 'Too many requests. Please try again later.' }
+  message: { success: false, error: 'Too many order attempts. Please try again later.' }
 });
-app.use(generalLimiter);
+const authLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  limit: 50,
+  standardHeaders: 'draft-8',
+  legacyHeaders: false,
+  message: { success: false, error: 'Too many requests. Please try again shortly.' }
+});
 
-let firebaseReady = false;
+const razorpay = new Razorpay({ key_id: KEY_ID, key_secret: KEY_SECRET });
+const supabase = createClient(SUPABASE_URL, SUPABASE_SECRET, {
+  auth: { autoRefreshToken: false, persistSession: false, detectSessionInUrl: false }
+});
+
+let firebaseAuth = null;
 try {
-  if (process.env.FIREBASE_SERVICE_ACCOUNT_BASE64) {
-    const json = Buffer.from(process.env.FIREBASE_SERVICE_ACCOUNT_BASE64, 'base64').toString('utf8');
-    const serviceAccount = JSON.parse(json);
-    admin.initializeApp({ credential: admin.credential.cert(serviceAccount) });
-    firebaseReady = true;
-  } else if (process.env.FIREBASE_SERVICE_ACCOUNT_JSON) {
-    const serviceAccount = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT_JSON);
-    admin.initializeApp({ credential: admin.credential.cert(serviceAccount) });
-    firebaseReady = true;
+  const serviceAccount = JSON.parse(FIREBASE_SERVICE_ACCOUNT_JSON);
+  if (serviceAccount.private_key) serviceAccount.private_key = serviceAccount.private_key.replace(/\\n/g, '\n');
+  const projectId = process.env.FIREBASE_PROJECT_ID || serviceAccount.project_id;
+  if (!projectId) throw new Error('FIREBASE_PROJECT_ID is missing from the service account JSON.');
+  if (!admin.apps.length) {
+    admin.initializeApp({ credential: admin.credential.cert({ ...serviceAccount, project_id: projectId }) });
   }
+  firebaseAuth = admin.auth();
 } catch (error) {
   console.error('Firebase Admin initialization failed:', error.message);
+  process.exit(1);
 }
 
-let productCache = { expiresAt: 0, value: null };
+const ORDER_HEADERS = [
+  'Order ID', 'Name', 'Email ID', 'Phone', 'Pin Code', 'Landmark',
+  'House No /Apartment No /Street No', 'Address', 'Product Title', 'Price',
+  'Base Price', 'Per Piece Price', 'Total Price', 'Size', 'Status', 'Tracking',
+  'Date', 'Product Image', 'Product URL', 'Quantity', 'Cancel Request',
+  'Custom Status Message', 'Payment Status', 'Payment Method'
+];
 
-function httpError(status, message) {
-  const error = new Error(message);
-  error.status = status;
-  return error;
+let productCache = { expiresAt: 0, products: null };
+
+function money(value) {
+  const number = Number(value);
+  return Number.isFinite(number) ? Math.round(number * 100) / 100 : NaN;
 }
 
-function asText(value, maxLength = 500) {
-  return String(value == null ? '' : value).trim().slice(0, maxLength);
+function parseMoney(value) {
+  if (typeof value === 'number') return money(value);
+  const cleaned = String(value == null ? '' : value)
+    .replace(/&(?:amp;)*#8377;/gi, '')
+    .replace(/₹|INR/gi, '')
+    .replace(/,/g, '')
+    .trim();
+  const match = cleaned.match(/-?\d+(?:\.\d{1,2})?/);
+  return match ? money(match[0]) : NaN;
 }
 
-function normalizeUrl(value) {
+function normalizeProductUrl(value) {
   try {
     const url = new URL(String(value || '').trim());
-    if (url.protocol !== 'https:') return '';
-    url.hash = '';
+    if (!['http:', 'https:'].includes(url.protocol)) return '';
     url.search = '';
+    url.hash = '';
+    url.hostname = url.hostname.toLowerCase();
     url.pathname = url.pathname.replace(/\/+$/, '') || '/';
     return url.toString().replace(/\/$/, '').toLowerCase();
   } catch (_) {
@@ -122,537 +150,626 @@ function normalizeUrl(value) {
   }
 }
 
-function parseRupees(value) {
-  if (typeof value === 'number' && Number.isFinite(value)) return value;
-  const cleaned = String(value == null ? '' : value).replace(/,/g, '').replace(/[^0-9.\-]/g, '');
-  if (!cleaned || cleaned === '.' || cleaned === '-') return NaN;
-  const number = Number(cleaned);
-  return Number.isFinite(number) ? number : NaN;
+function cleanText(value, maxLength = 500) {
+  return String(value == null ? '' : value).trim().replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, '').slice(0, maxLength);
 }
 
-function jsonEqualSafe(left, right) {
-  const a = Buffer.from(String(left || ''), 'utf8');
-  const b = Buffer.from(String(right || ''), 'utf8');
-  return a.length === b.length && a.length > 0 && crypto.timingSafeEqual(a, b);
+function requireFields(body, fields) {
+  const missing = fields.filter(field => !cleanText(body[field], 1000));
+  if (missing.length) throw httpError(400, `Missing required field(s): ${missing.join(', ')}`);
 }
 
-function requireRazorpay() {
-  if (!razorpay) throw httpError(503, 'Payment service is not configured.');
+function httpError(status, message) {
+  const error = new Error(message);
+  error.status = status;
+  return error;
 }
 
-function requireOrderScript() {
-  if (!ORDER_SHEET_URL || !ORDER_SCRIPT_SECRET) {
-    throw httpError(503, 'Order-sheet integration is not configured.');
+function parseQuantity(value) {
+  const quantity = Number(value);
+  if (!Number.isInteger(quantity) || ![1, 2, 3].includes(quantity)) {
+    throw httpError(400, 'Quantity must be 1, 2, or 3.');
   }
-}
-
-function requireSupabase() {
-  if (!supabase) throw httpError(503, 'Private order storage is not configured.');
-}
-
-async function getProducts(forceRefresh = false) {
-  if (!PRODUCT_SCRIPT_URL) throw httpError(503, 'Product-sheet integration is not configured.');
-  if (!forceRefresh && productCache.value && productCache.expiresAt > Date.now()) {
-    return productCache.value;
-  }
-
-  const response = await fetch(PRODUCT_SCRIPT_URL, {
-    method: 'GET',
-    headers: { Accept: 'application/json' },
-    signal: AbortSignal.timeout(15000)
-  });
-  if (!response.ok) throw httpError(502, 'Unable to read the product sheet.');
-  const records = await response.json();
-  if (!Array.isArray(records)) throw httpError(502, 'Product sheet returned an invalid format.');
-
-  productCache = { value: records, expiresAt: Date.now() + 60 * 1000 };
-  return records;
-}
-
-function sizeFromSheet(rawValue, requestedSize) {
-  const raw = asText(rawValue, 200);
-  const wanted = asText(requestedSize, 40).toLowerCase();
-  if (!wanted) return '';
-  if (!raw) return ''; // Size must be present in the product sheet to be considered valid.
-
-  let candidates = raw.split(/[,;|/]+/).map((x) => x.trim()).filter(Boolean);
-  if (candidates.length === 1 && !/^free\s*size$/i.test(candidates[0]) && /\s+/.test(candidates[0])) {
-    candidates = candidates[0].split(/\s+/).filter(Boolean);
-  }
-  const match = candidates.find((candidate) => candidate.toLowerCase() === wanted);
-  if (match) return match;
-  if (raw.toLowerCase() === wanted) return raw;
-  return '';
-}
-
-async function getProductAndQuote(productURL, selectedSize, quantity) {
-  const normalizedUrl = normalizeUrl(productURL);
-  if (!normalizedUrl) throw httpError(400, 'Invalid product URL.');
-
-  const qty = Number(quantity);
-  if (!Number.isInteger(qty) || qty < 1 || qty > 10) {
-    throw httpError(400, 'Quantity must be a whole number between 1 and 10.');
-  }
-
-  const products = await getProducts();
-  const product = products.find((item) => normalizeUrl(item.Link) === normalizedUrl);
-  if (!product) throw httpError(404, 'Product was not found in the product sheet.');
-
-  const canonicalSize = sizeFromSheet(product.Size, selectedSize);
-  if (!canonicalSize) throw httpError(400, 'The selected size is not available for this product.');
-
-  const unitPrice = parseRupees(product.Price);
-  const basePriceParsed = parseRupees(product['Base Price']);
-  if (!Number.isFinite(unitPrice) || unitPrice <= 0) {
-    throw httpError(400, 'The product sheet contains an invalid selling price.');
-  }
-  const basePrice = Number.isFinite(basePriceParsed) && basePriceParsed > 0
-    ? basePriceParsed
-    : unitPrice;
-
-  // Keep the bundle discounts already applied by Product Post's goToCheckout():
-  // quantity 2 = 5% off; quantity 3 = 7% off; other quantities = no bundle discount.
-  const quantityDiscountPercent = qty === 2 ? 5 : (qty === 3 ? 7 : 0);
-  const rawSubtotal = unitPrice * qty;
-  const discountedSubtotal = Math.round(rawSubtotal * (1 - quantityDiscountPercent / 100));
-  const perPiecePrice = Math.round(discountedSubtotal / qty);
-
-  return {
-    product,
-    productURL: asText(product.Link, 1000),
-    normalizedUrl,
-    selectedSize: canonicalSize,
-    quantity: qty,
-    unitPrice,
-    basePrice,
-    quantityDiscountPercent,
-    discountedSubtotal,
-    perPiecePrice,
-    amountInPaise: Math.round(discountedSubtotal * 100)
-  };
-}
-
-function notesForQuote(quote) {
-  return {
-    product_url_sha256: crypto.createHash('sha256').update(quote.normalizedUrl).digest('hex'),
-    selected_size: quote.selectedSize.slice(0, 80),
-    quantity: String(quote.quantity),
-    catalog_unit_price: String(quote.unitPrice),
-    base_price: String(quote.basePrice),
-    quantity_discount_percent: String(quote.quantityDiscountPercent),
-    discounted_subtotal: String(quote.discountedSubtotal),
-    product_title: asText(quote.product.Name, 240)
-  };
-}
-
-function quoteFromRazorpayOrder(order) {
-  const notes = order && order.notes ? order.notes : {};
-  const quantity = Number(notes.quantity);
-  const unitPrice = Number(notes.catalog_unit_price);
-  const basePrice = Number(notes.base_price);
-  const discount = Number(notes.quantity_discount_percent);
-  const subtotal = Number(notes.discounted_subtotal);
-  if (!Number.isInteger(quantity) || quantity < 1 || quantity > 10 ||
-      !Number.isFinite(unitPrice) || unitPrice <= 0 ||
-      !Number.isFinite(basePrice) || basePrice <= 0 ||
-      ![0, 5, 7].includes(discount) || !Number.isFinite(subtotal) || subtotal <= 0) {
-    throw httpError(400, 'Razorpay order notes are incomplete. Please restart checkout.');
-  }
-  const expectedDiscount = quantity === 2 ? 5 : (quantity === 3 ? 7 : 0);
-  const expectedSubtotal = Math.round(unitPrice * quantity * (1 - expectedDiscount / 100));
-  if (discount !== expectedDiscount || subtotal !== expectedSubtotal ||
-      Math.round(subtotal * 100) !== Number(order.amount)) {
-    throw httpError(400, 'Razorpay order amount does not match the server-calculated amount.');
-  }
-  return {
-    quantity,
-    unitPrice,
-    basePrice,
-    quantityDiscountPercent: discount,
-    discountedSubtotal: subtotal,
-    perPiecePrice: Math.round(subtotal / quantity),
-    amountInPaise: Math.round(subtotal * 100),
-    selectedSize: asText(notes.selected_size, 80),
-    productTitleFromOrder: asText(notes.product_title, 240),
-    productUrlHash: asText(notes.product_url_sha256, 64)
-  };
+  return quantity;
 }
 
 function validateCustomer(body) {
+  requireFields(body, ['name', 'email', 'phone', 'pin', 'address']);
   const customer = {
-    name: asText(body.name, 100),
-    email: asText(body.email, 180).toLowerCase(),
-    phone: asText(body.phone, 30),
-    pin: asText(body.pin, 10),
-    landmark: asText(body.landmark, 180),
-    house: asText(body.house, 180),
-    address: asText(body.address, 600)
+    name: cleanText(body.name, 100),
+    email: cleanText(body.email, 180).toLowerCase(),
+    phone: cleanText(body.phone, 24),
+    pin: cleanText(body.pin, 6),
+    landmark: cleanText(body.landmark, 150),
+    house: cleanText(body.house, 200),
+    address: cleanText(body.address, 1000)
   };
-  if (!customer.name || !customer.email || !customer.phone || !customer.pin || !customer.address) {
-    throw httpError(400, 'Name, email, phone, pin code and address are required.');
-  }
-  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(customer.email)) {
-    throw httpError(400, 'Invalid email address.');
-  }
-  if (!/^\+91\s?[6-9]\d{9}$/.test(customer.phone)) {
-    throw httpError(400, 'Invalid Indian mobile number.');
-  }
-  if (!/^\d{6}$/.test(customer.pin)) throw httpError(400, 'Invalid pin code.');
+  if (customer.name.length < 2) throw httpError(400, 'Please enter a valid full name.');
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(customer.email)) throw httpError(400, 'Please enter a valid email address.');
+  if (!/^\+91\s?[6-9]\d{9}$/.test(customer.phone)) throw httpError(400, 'Please enter a valid Indian mobile number.');
+  if (!/^\d{6}$/.test(customer.pin)) throw httpError(400, 'Please enter a valid 6-digit PIN code.');
+  if (customer.address.length < 8) throw httpError(400, 'Please enter a complete delivery address.');
   return customer;
 }
 
-function buildOrderRecord({ quote, customer, paymentMethod, paymentStatus, razorpayOrderId, razorpayPaymentId }) {
-  const codFee = paymentMethod === 'Cash on Delivery' ? COD_FEE_RUPEES : 0;
-  const totalPrice = quote.discountedSubtotal + codFee;
-  const now = new Date();
-  const orderId = `AW-${now.getTime()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
-  const product = quote.product || {};
-  const productTitle = asText(product.Name || quote.productTitleFromOrder, 240) || 'Aura Wardrobe Product';
-  const productImage = asText(product.Image, 1500);
-  const productURL = asText(product.Link, 1000);
-  const status = 'Processing';
+function getIdempotencyKey(req) {
+  const key = cleanText(req.get('Idempotency-Key') || (req.body && req.body.idempotencyKey), 80);
+  if (!/^[A-Za-z0-9._:-]{8,80}$/.test(key)) {
+    throw httpError(400, 'A valid checkout request key is required. Refresh checkout and try again.');
+  }
+  return key;
+}
 
-  return {
-    sheet: {
-      'Order ID': orderId,
-      'Name': customer.name,
-      'Email ID': customer.email,
-      'Phone': customer.phone,
-      'Pin Code': customer.pin,
-      'Landmark': customer.landmark,
-      'House No /Apartment No /Street No': customer.house,
-      'Address': customer.address,
-      'Product Title': productTitle,
-      'Price': quote.perPiecePrice,
-      'Base Price': quote.basePrice,
-      'Per Piece Price': quote.perPiecePrice,
-      'Total Price': totalPrice,
-      'Size': quote.selectedSize,
-      'Status': status,
-      'Tracking': '',
-      'Date': now.toISOString(),
-      'Product Image': productImage,
-      'Product URL': productURL,
-      'Quantity': quote.quantity,
-      'Cancel Request': '',
-      'Custom Status Message': '',
-      'Payment Status': paymentStatus,
-      'Payment Method': paymentMethod
-    },
-    supabase: {
-      order_id: orderId,
-      razorpay_order_id: razorpayOrderId || null,
-      razorpay_payment_id: razorpayPaymentId || null,
-      customer_name: customer.name,
-      email: customer.email,
-      phone: customer.phone,
-      pin_code: customer.pin,
-      landmark: customer.landmark,
-      house_no: customer.house,
-      address: customer.address,
-      product_title: productTitle,
-      price: quote.perPiecePrice,
-      base_price: quote.basePrice,
-      per_piece_price: quote.perPiecePrice,
-      total_price: totalPrice,
-      size: quote.selectedSize,
-      status,
-      tracking: '',
-      ordered_at: now.toISOString(),
-      product_image: productImage,
-      product_url: productURL,
-      quantity: quote.quantity,
-      cancel_request: '',
-      custom_status_message: '',
-      payment_status: paymentStatus,
-      payment_method: paymentMethod
+async function appsScriptGet(baseUrl, params = {}) {
+  const url = new URL(baseUrl);
+  url.searchParams.set('token', APPS_SCRIPT_API_SECRET);
+  Object.entries(params).forEach(([key, value]) => url.searchParams.set(key, String(value)));
+  const response = await fetch(url, { method: 'GET', redirect: 'follow', signal: AbortSignal.timeout(15000) });
+  const text = await response.text();
+  if (!response.ok) throw new Error(`Apps Script GET failed (${response.status}): ${text.slice(0, 300)}`);
+  try { return JSON.parse(text); } catch (_) { throw new Error('Apps Script returned a non-JSON response. Check its deployment.'); }
+}
+
+async function appsScriptPost(baseUrl, payload) {
+  const response = await fetch(baseUrl, {
+    method: 'POST',
+    redirect: 'follow',
+    headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+    body: JSON.stringify({ ...payload, token: APPS_SCRIPT_API_SECRET }),
+    signal: AbortSignal.timeout(20000)
+  });
+  const text = await response.text();
+  if (!response.ok) throw new Error(`Apps Script POST failed (${response.status}): ${text.slice(0, 300)}`);
+  try { return JSON.parse(text); } catch (_) { throw new Error(`Apps Script returned an unexpected response: ${text.slice(0, 200)}`); }
+}
+
+async function getProducts(forceRefresh = false) {
+  if (!forceRefresh && productCache.products && productCache.expiresAt > Date.now()) return productCache.products;
+  const products = await appsScriptGet(PRODUCT_SCRIPT_URL);
+  if (!Array.isArray(products)) throw new Error('Product Apps Script did not return a product array.');
+  productCache = { products, expiresAt: Date.now() + 45 * 1000 };
+  return products;
+}
+
+async function findProduct(productURL) {
+  const normalURL = normalizeProductUrl(productURL);
+  if (!normalURL) throw httpError(400, 'Invalid product URL.');
+  let products = await getProducts();
+  let product = products.find(row => normalizeProductUrl(row.Link) === normalURL);
+  if (!product) {
+    products = await getProducts(true);
+    product = products.find(row => normalizeProductUrl(row.Link) === normalURL);
+  }
+  if (!product) throw httpError(404, 'This product is not listed in the product Google Sheet. Check its Link column.');
+  return product;
+}
+
+function priceQuote(product, selectedSize, quantity) {
+  const unitPrice = parseMoney(product.Price);
+  const basePrice = parseMoney(product['Base Price']);
+  if (!Number.isFinite(unitPrice) || unitPrice <= 0) throw httpError(409, 'This product has an invalid Price in the product sheet.');
+  const sizeText = cleanText(product.Size, 300);
+  if (sizeText) {
+    const allowedSizes = sizeText.split(/[,;|/]+/).map(value => value.trim().toLowerCase()).filter(Boolean);
+    if (allowedSizes.length && !allowedSizes.includes(selectedSize.toLowerCase())) {
+      throw httpError(400, 'The selected size is not available for this product.');
     }
+  }
+  const quantityDiscountPercent = quantity === 2 ? 5 : quantity === 3 ? 7 : 0;
+  const rawTotal = unitPrice * quantity * (1 - quantityDiscountPercent / 100);
+  const perPiecePrice = money(Math.round((rawTotal / quantity) * 100) / 100);
+  const productTotal = money(perPiecePrice * quantity);
+  const codTotal = money(productTotal + COD_FEE_INR);
+  return {
+    product: {
+      name: cleanText(product.Name, 200),
+      image: cleanText(product.Image, 2000),
+      url: cleanText(product.Link, 2000),
+      sizeList: sizeText
+    },
+    unitPrice,
+    basePrice: Number.isFinite(basePrice) && basePrice > 0 ? basePrice : unitPrice,
+    perPiecePrice,
+    quantity,
+    quantityDiscountPercent,
+    productTotal,
+    onlineTotal: productTotal,
+    codFee: COD_FEE_INR,
+    codTotal
   };
 }
 
-async function callOrderSheet(payload) {
-  requireOrderScript();
-  const response = await fetch(ORDER_SHEET_URL, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-    body: JSON.stringify({ ...payload, secret: ORDER_SCRIPT_SECRET }),
-    signal: AbortSignal.timeout(25000)
+function makeOrderId() {
+  const date = new Date();
+  const day = date.toISOString().slice(0, 10).replace(/-/g, '');
+  return `AW${day}${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+}
+
+function makeOrderRecord(customer, quote, paymentMethod, idempotencyKey) {
+  const now = new Date().toISOString();
+  const isCOD = paymentMethod === 'Cash on Delivery';
+  return {
+    order_id: makeOrderId(),
+    idempotency_key: idempotencyKey,
+    customer_name: customer.name,
+    email: customer.email,
+    phone: customer.phone,
+    pin_code: customer.pin,
+    landmark: customer.landmark,
+    house: customer.house,
+    address: customer.address,
+    product_title: quote.product.name,
+    price: quote.unitPrice,
+    base_price: quote.basePrice,
+    per_piece_price: quote.perPiecePrice,
+    total_price: isCOD ? quote.codTotal : quote.onlineTotal,
+    size: cleanText(quote.selectedSize || '', 80),
+    status: 'Processing',
+    tracking: '',
+    order_date: now,
+    product_image: quote.product.image,
+    product_url: quote.product.url,
+    quantity: quote.quantity,
+    cancel_request: '',
+    custom_status_message: 'Your Order is currently under review.',
+    payment_status: isCOD ? 'Pending' : 'Payment Pending',
+    payment_method: paymentMethod,
+    discount_percent: quote.quantityDiscountPercent,
+    cod_fee: isCOD ? quote.codFee : 0,
+    razorpay_order_id: null,
+    razorpay_payment_id: null,
+    sync_status: isCOD ? 'pending' : 'payment_pending',
+    created_at: now,
+    updated_at: now
+  };
+}
+
+function dbOrderToSheetOrder(row) {
+  return {
+    'Order ID': row.order_id,
+    'Name': row.customer_name,
+    'Email ID': row.email,
+    'Phone': row.phone,
+    'Pin Code': row.pin_code,
+    'Landmark': row.landmark || '',
+    'House No /Apartment No /Street No': row.house || '',
+    'Address': row.address,
+    'Product Title': row.product_title,
+    'Price': row.price,
+    'Base Price': row.base_price,
+    'Per Piece Price': row.per_piece_price,
+    'Total Price': row.total_price,
+    'Size': row.size,
+    'Status': row.status,
+    'Tracking': row.tracking || '',
+    'Date': row.order_date,
+    'Product Image': row.product_image,
+    'Product URL': row.product_url,
+    'Quantity': row.quantity,
+    'Cancel Request': row.cancel_request || '',
+    'Custom Status Message': row.custom_status_message || '',
+    'Payment Status': row.payment_status,
+    'Payment Method': row.payment_method
+  };
+}
+
+function sheetOrderToClient(row) {
+  return {
+    'Order ID': row.order_id || row['Order ID'] || '',
+    'Name': row.customer_name || row.Name || '',
+    'Email ID': row.email || row['Email ID'] || '',
+    'Phone': row.phone || row.Phone || '',
+    'Pin Code': row.pin_code || row['Pin Code'] || '',
+    'Landmark': row.landmark || row.Landmark || '',
+    'House No /Apartment No /Street No': row.house || row['House No /Apartment No /Street No'] || '',
+    'Address': row.address || row.Address || '',
+    'Product Title': row.product_title || row['Product Title'] || '',
+    'Price': row.price ?? row.Price ?? 0,
+    'Base Price': row.base_price ?? row['Base Price'] ?? 0,
+    'Per Piece Price': row.per_piece_price ?? row['Per Piece Price'] ?? 0,
+    'Total Price': row.total_price ?? row['Total Price'] ?? 0,
+    'Size': row.size || row.Size || '',
+    'Status': row.status || row.Status || 'Processing',
+    'Tracking': row.tracking || row.Tracking || '',
+    'Date': row.order_date || row.Date || '',
+    'Product Image': row.product_image || row['Product Image'] || '',
+    'Product URL': row.product_url || row['Product URL'] || '',
+    'Quantity': row.quantity ?? row.Quantity ?? 1,
+    'Cancel Request': row.cancel_request || row['Cancel Request'] || '',
+    'Custom Status Message': row.custom_status_message || row['Custom Status Message'] || '',
+    'Payment Status': row.payment_status || row['Payment Status'] || '',
+    'Payment Method': row.payment_method || row['Payment Method'] || ''
+  };
+}
+
+async function getOrderByIdempotencyKey(key) {
+  const { data, error } = await supabase.from('orders').select('*').eq('idempotency_key', key).maybeSingle();
+  if (error) throw new Error(`Supabase idempotency lookup failed: ${error.message}`);
+  return data;
+}
+
+async function getOrderByRazorpayId(razorpayOrderId) {
+  const { data, error } = await supabase.from('orders').select('*').eq('razorpay_order_id', razorpayOrderId).maybeSingle();
+  if (error) throw new Error(`Supabase order lookup failed: ${error.message}`);
+  return data;
+}
+
+async function saveOrderToSupabase(record) {
+  const { data, error } = await supabase.from('orders').upsert(record, { onConflict: 'order_id' }).select('*').single();
+  if (error) throw new Error(`Supabase order save failed: ${error.message}`);
+  return data;
+}
+
+async function markSheetSynced(orderId) {
+  const { error } = await supabase.from('orders').update({ sync_status: 'synced', updated_at: new Date().toISOString() }).eq('order_id', orderId);
+  if (error) throw new Error(`Order saved, but Supabase sync status could not be updated: ${error.message}`);
+}
+
+async function writeOrderToSheet(record) {
+  const result = await appsScriptPost(ORDER_SCRIPT_URL, {
+    action: 'save_order',
+    order: dbOrderToSheetOrder(record)
   });
-  if (!response.ok) throw new Error(`Order Apps Script HTTP ${response.status}`);
-  const result = await response.json();
-  if (!result || result.success !== true) {
-    const message = asText(result && (result.error || result.message), 250) || 'Order Apps Script rejected the request.';
-    const status = payload.action === 'cancelOrder' ? 409 : (payload.action === 'saveReview' ? 400 : 502);
-    throw httpError(status, message);
+  if (!result || !['success', 'duplicate'].includes(result.status)) {
+    throw new Error(result && result.message ? result.message : 'Order Apps Script did not confirm saving the order.');
   }
   return result;
 }
 
-async function insertSupabaseOrder(record) {
-  requireSupabase();
-  const { error } = await supabase.from(SUPABASE_TABLE).insert(record);
-  if (error && error.code === '23505') return { duplicate: true };
-  if (error) throw new Error(`Supabase insert failed: ${error.message}`);
-  return { inserted: true };
+function safeRequestToken(req) {
+  const header = req.get('authorization') || '';
+  const match = header.match(/^Bearer\s+(.+)$/i);
+  return match ? match[1].trim() : '';
 }
 
-async function persistOrder(record) {
-  // Payment has already been captured (or this is COD). Keep each destination independent:
-  // a transient outage in one store must not cause a paid customer to be told payment failed.
-  const results = await Promise.allSettled([
-    callOrderSheet({ action: 'saveOrder', order: record.sheet }),
-    insertSupabaseOrder(record.supabase)
-  ]);
-  const sheetOk = results[0].status === 'fulfilled';
-  const supabaseOk = results[1].status === 'fulfilled';
-  if (!sheetOk) console.error('Order sheet write failed for', record.sheet['Order ID'], results[0].reason && results[0].reason.message);
-  if (!supabaseOk) console.error('Supabase write failed for', record.sheet['Order ID'], results[1].reason && results[1].reason.message);
-  return { sheetOk, supabaseOk };
-}
-
-function requireFirebaseAuth(req, res, next) {
-  (async () => {
-    if (!firebaseReady) throw httpError(503, 'Firebase authentication is not configured on the backend.');
-    const header = asText(req.headers.authorization, 3000);
-    const match = header.match(/^Bearer\s+(.+)$/i);
-    if (!match) throw httpError(401, 'Sign-in is required.');
-    const decoded = await admin.auth().verifyIdToken(match[1]);
-    if (!decoded.email) throw httpError(403, 'The signed-in account has no email address.');
-    req.user = decoded;
-    next();
-  })().catch(next);
-}
-
-function authenticatedEmail(req) {
-  const tokenEmail = asText(req.user && req.user.email, 180).toLowerCase();
-  const requestedEmail = asText(req.query.email, 180).toLowerCase();
-  if (requestedEmail && requestedEmail !== tokenEmail) {
-    throw httpError(403, 'You can only access orders for your signed-in email address.');
+async function requireFirebaseUser(req, res, next) {
+  try {
+    const idToken = safeRequestToken(req);
+    if (!idToken) return res.status(401).json({ success: false, error: 'Please sign in again.' });
+    const decoded = await firebaseAuth.verifyIdToken(idToken, true);
+    if (!decoded.email) return res.status(403).json({ success: false, error: 'Your account does not have an email address.' });
+    req.authUser = { uid: decoded.uid, email: String(decoded.email).toLowerCase() };
+    return next();
+  } catch (error) {
+    return res.status(401).json({ success: false, error: 'Your login session expired. Please log in again.' });
   }
-  return tokenEmail;
 }
 
-function generateOrderIdForSheet() {
-  return `AW-${Date.now()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+function safeCompareHex(expected, received) {
+  if (typeof received !== 'string' || !/^[a-f0-9]{64}$/i.test(received)) return false;
+  const a = Buffer.from(expected, 'hex');
+  const b = Buffer.from(received, 'hex');
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 
-app.get('/', (req, res) => res.json({ service: 'Aura Wardrobe API', status: 'ok' }));
-app.get('/health', (req, res) => res.json({ status: 'ok' }));
+function generateRazorpaySignature(orderId, paymentId) {
+  return crypto.createHmac('sha256', KEY_SECRET).update(`${orderId}|${paymentId}`).digest('hex');
+}
 
-// Public product catalogue proxy. Product details are already public on the storefront.
-app.get('/api/products', async (req, res, next) => {
+function buildQuoteFromBody(body) {
+  const productURL = cleanText(body.productURL || body.link || body.url, 2000);
+  const selectedSize = cleanText(body.selectedSize || body.size, 80);
+  const quantity = parseQuantity(body.quantity);
+  if (!selectedSize) throw httpError(400, 'Please select a size.');
+  return { productURL, selectedSize, quantity };
+}
+
+function checkoutMatchesExistingOrder(record, customer, request, paymentMethod) {
+  return Boolean(record &&
+    record.email === customer.email &&
+    record.customer_name === customer.name &&
+    record.phone === customer.phone &&
+    record.pin_code === customer.pin &&
+    (record.landmark || '') === customer.landmark &&
+    (record.house || '') === customer.house &&
+    record.address === customer.address &&
+    record.payment_method === paymentMethod &&
+    normalizeProductUrl(record.product_url) === normalizeProductUrl(request.productURL) &&
+    String(record.size || '').toLowerCase() === request.selectedSize.toLowerCase() &&
+    Number(record.quantity) === request.quantity);
+}
+
+app.get('/health', (_req, res) => res.json({ success: true, status: 'ok' }));
+
+// Public storefront catalog. Google Sheet/Apps Script URLs and the Apps Script secret stay on Render.
+app.get('/products', publicLimiter, async (_req, res, next) => {
   try {
     const products = await getProducts();
-    res.set('Cache-Control', 'public, max-age=60');
+    res.set('Cache-Control', 'public, max-age=45');
     res.json(products);
   } catch (error) { next(error); }
 });
 
-// Public, read-only customer reviews. The Apps Script secret never leaves Render.
-app.get('/api/reviews', async (req, res, next) => {
+// Public review display. Review submission itself requires a verified Firebase ID token.
+app.get('/reviews', publicLimiter, async (req, res, next) => {
   try {
-    requireOrderScript();
-    const result = await callOrderSheet({ action: 'listReviews' });
-    res.set('Cache-Control', 'public, max-age=60');
-    res.json(Array.isArray(result.reviews) ? result.reviews : []);
+    const reviews = await appsScriptGet(ORDER_SCRIPT_URL, { type: 'reviews' });
+    if (!Array.isArray(reviews)) throw new Error('Review Apps Script did not return an array.');
+    const requestedURL = normalizeProductUrl(req.query.productURL || '');
+    const filtered = requestedURL
+      ? reviews.filter(review => normalizeProductUrl(review['Product URL']) === requestedURL)
+      : reviews;
+    // Public product pages need only review content. Never return order IDs or customer emails.
+    const publicReviews = filtered.map(review => ({
+      'Product URL': cleanText(review['Product URL'], 2000),
+      'Rating': Number(review.Rating) || 0,
+      'Review': cleanText(review.Review, 2000),
+      'username': cleanText(review.username, 80),
+      'Image URL': cleanText(review['Image URL'], 2000)
+    }));
+    res.set('Cache-Control', 'public, max-age=30');
+    res.json(publicReviews);
   } catch (error) { next(error); }
 });
 
-// Compatibility with the currently uploaded Checkout page.
-app.post('/create-order', paymentLimiter, async (req, res, next) => {
+// A quote endpoint displays the trusted sheet price without creating a Razorpay order.
+app.post('/quote', publicLimiter, async (req, res, next) => {
   try {
-    requireRazorpay();
-    const quote = await getProductAndQuote(req.body.productURL, req.body.selectedSize, req.body.quantity);
-    const receipt = `aw${Date.now()}${crypto.randomBytes(4).toString('hex')}`.slice(0, 40);
-    const order = await razorpay.orders.create({
-      amount: quote.amountInPaise,
+    const request = buildQuoteFromBody(req.body || {});
+    const product = await findProduct(request.productURL);
+    const quote = priceQuote(product, request.selectedSize, request.quantity);
+    quote.selectedSize = request.selectedSize;
+    res.json({ success: true, ...quote });
+  } catch (error) { next(error); }
+});
+
+// Create a Razorpay order only after the customer clicks Place Order.
+app.post('/create-order', orderLimiter, async (req, res, next) => {
+  try {
+    const request = buildQuoteFromBody(req.body || {});
+    const customer = validateCustomer(req.body || {});
+    const idempotencyKey = getIdempotencyKey(req);
+    const existing = await getOrderByIdempotencyKey(idempotencyKey);
+    if (existing) {
+      if (!checkoutMatchesExistingOrder(existing, customer, request, 'UPI/Online Payment')) {
+        throw httpError(409, 'This checkout request key belongs to a different order. Refresh checkout and try again.');
+      }
+      if (existing.payment_status === 'Paid') {
+        throw httpError(409, 'This order has already been paid. Check My Orders before trying again.');
+      }
+      if (existing.razorpay_order_id) {
+        return res.json({ success: true, orderId: existing.order_id, razorpayOrderId: existing.razorpay_order_id, amountInPaise: Math.round(Number(existing.total_price) * 100), currency: 'INR', keyId: KEY_ID });
+      }
+      throw httpError(409, 'This order is already being initialized. Refresh checkout and try again.');
+    }
+
+    const product = await findProduct(request.productURL);
+    const quote = priceQuote(product, request.selectedSize, request.quantity);
+    quote.selectedSize = request.selectedSize;
+    const orderId = makeOrderId();
+    const amountInPaise = Math.round(quote.onlineTotal * 100);
+    const razorpayOrder = await razorpay.orders.create({
+      amount: amountInPaise,
       currency: 'INR',
-      receipt,
-      notes: notesForQuote(quote)
+      receipt: orderId,
+      notes: { aura_order_id: orderId, product_url: normalizeProductUrl(request.productURL), quantity: String(request.quantity) }
     });
-    res.json({ success: true, orderId: order.id, amountInPaise: order.amount });
+
+    const record = makeOrderRecord(customer, quote, 'UPI/Online Payment', idempotencyKey);
+    record.order_id = orderId;
+    record.razorpay_order_id = razorpayOrder.id;
+    record.total_price = quote.onlineTotal;
+    record.payment_status = 'Payment Pending';
+    record.sync_status = 'payment_pending';
+    await saveOrderToSupabase(record);
+
+    res.json({ success: true, orderId, razorpayOrderId: razorpayOrder.id, amountInPaise, currency: 'INR', keyId: KEY_ID });
   } catch (error) { next(error); }
 });
 
-app.post('/verify-payment', paymentLimiter, async (req, res, next) => {
+// COD orders never go through Razorpay/payment verification. Product/customer validation still happens server-side.
+app.post('/create-cod-order', orderLimiter, async (req, res, next) => {
   try {
-    requireRazorpay();
-    requireOrderScript();
-    requireSupabase();
-
-    const paymentId = asText(req.body.razorpay_payment_id, 100);
-    const submittedOrderId = asText(req.body.razorpay_order_id, 100);
-    const signature = asText(req.body.razorpay_signature, 256);
-    if (!paymentId || !submittedOrderId || !signature) {
-      throw httpError(400, 'Missing Razorpay payment verification fields.');
+    const request = buildQuoteFromBody(req.body || {});
+    const customer = validateCustomer(req.body || {});
+    const idempotencyKey = getIdempotencyKey(req);
+    let record = await getOrderByIdempotencyKey(idempotencyKey);
+    if (record) {
+      if (!checkoutMatchesExistingOrder(record, customer, request, 'Cash on Delivery')) {
+        throw httpError(409, 'This checkout request key belongs to a different order. Refresh checkout and try again.');
+      }
+      if (record.sync_status !== 'synced') {
+        await writeOrderToSheet(record);
+        await markSheetSynced(record.order_id);
+        record.sync_status = 'synced';
+      }
+      return res.json({ success: true, order: dbOrderToSheetOrder(record), message: 'COD order confirmed.' });
     }
 
-    // Fetch payment from Razorpay first so the order_id used in the HMAC comes from Razorpay,
-    // not solely from browser-supplied data.
-    let payment = await razorpay.payments.fetch(paymentId);
-    if (!payment || !payment.order_id || payment.order_id !== submittedOrderId) {
-      throw httpError(400, 'Payment does not belong to the submitted Razorpay order.');
+    const product = await findProduct(request.productURL);
+    const quote = priceQuote(product, request.selectedSize, request.quantity);
+    quote.selectedSize = request.selectedSize;
+    record = makeOrderRecord(customer, quote, 'Cash on Delivery', idempotencyKey);
+    await saveOrderToSupabase(record);
+
+    try {
+      await writeOrderToSheet(record);
+      await markSheetSynced(record.order_id);
+      record.sync_status = 'synced';
+    } catch (sheetError) {
+      console.error('COD order stored in Supabase but not yet in Google Sheet:', sheetError.message);
+      return res.status(503).json({ success: false, partial: true, orderId: record.order_id, error: 'Order was saved securely but Google Sheet sync failed. Please do not place it again; contact Aura Wardrobe with this Order ID.' });
     }
 
-    const generatedSignature = crypto.createHmac('sha256', process.env.KEY_SECRET)
-      .update(`${payment.order_id}|${payment.id}`)
-      .digest('hex');
-    if (!jsonEqualSafe(generatedSignature, signature)) {
-      throw httpError(400, 'Invalid Razorpay payment signature.');
+    res.json({ success: true, order: dbOrderToSheetOrder(record), message: 'COD order confirmed.' });
+  } catch (error) { next(error); }
+});
+
+// Verify Razorpay's signature and fetch the payment from Razorpay before confirming an online order.
+app.post('/verify-payment', orderLimiter, async (req, res, next) => {
+  try {
+    const { razorpay_order_id: razorpayOrderId, razorpay_payment_id: razorpayPaymentId, razorpay_signature: signature } = req.body || {};
+    if (!razorpayOrderId || !razorpayPaymentId || !signature) throw httpError(400, 'Payment verification details are incomplete.');
+
+    const record = await getOrderByRazorpayId(String(razorpayOrderId));
+    if (!record) throw httpError(404, 'This payment order was not created by Aura Wardrobe.');
+    const expectedSignature = generateRazorpaySignature(String(razorpayOrderId), String(razorpayPaymentId));
+    if (!safeCompareHex(expectedSignature, String(signature))) throw httpError(400, 'Invalid payment signature.');
+
+    if (record.payment_status === 'Paid' && record.razorpay_payment_id === razorpayPaymentId) {
+      if (record.sync_status !== 'synced') {
+        try {
+          await writeOrderToSheet(record);
+          await markSheetSynced(record.order_id);
+          record.sync_status = 'synced';
+        } catch (sheetError) {
+          console.error('Previously verified payment still needs Google Sheet sync:', sheetError.message);
+          return res.json({ success: true, orderId: record.order_id, syncPending: true, message: 'Payment already verified. Order Sheet sync is still pending.', order: dbOrderToSheetOrder(record) });
+        }
+      }
+      return res.json({ success: true, orderId: record.order_id, message: 'Payment already verified.', order: dbOrderToSheetOrder(record) });
     }
 
-    const razorpayOrder = await razorpay.orders.fetch(payment.order_id);
-    const quote = quoteFromRazorpayOrder(razorpayOrder);
-    if (payment.currency !== 'INR' || Number(payment.amount) !== quote.amountInPaise) {
-      throw httpError(400, 'Payment amount or currency does not match the order.');
+    const payment = await razorpay.payments.fetch(String(razorpayPaymentId));
+    const expectedAmount = Math.round(Number(record.total_price) * 100);
+    if (payment.order_id !== razorpayOrderId || Number(payment.amount) !== expectedAmount || payment.currency !== 'INR') {
+      throw httpError(400, 'The payment does not match the saved order amount.');
+    }
+    if (payment.status !== 'captured') {
+      throw httpError(409, 'Payment is not captured yet. Please contact support before trying to pay again.');
     }
 
-    const requestedUrl = normalizeUrl(req.body.productURL);
-    const requestedUrlHash = requestedUrl
-      ? crypto.createHash('sha256').update(requestedUrl).digest('hex')
-      : '';
-    if (!requestedUrlHash || requestedUrlHash !== quote.productUrlHash ||
-        asText(req.body.selectedSize, 80).toLowerCase() !== quote.selectedSize.toLowerCase() ||
-        Number(req.body.quantity) !== quote.quantity) {
-      throw httpError(400, 'Checkout details do not match the server-created Razorpay order.');
+    const updatedRecord = {
+      ...record,
+      razorpay_payment_id: String(razorpayPaymentId),
+      payment_status: 'Paid',
+      sync_status: 'sheet_pending',
+      updated_at: new Date().toISOString()
+    };
+    await saveOrderToSupabase(updatedRecord);
+
+    try {
+      await writeOrderToSheet(updatedRecord);
+      await markSheetSynced(updatedRecord.order_id);
+      updatedRecord.sync_status = 'synced';
+    } catch (sheetError) {
+      console.error('Payment verified and stored in Supabase, but Google Sheet sync failed:', sheetError.message);
+      return res.json({ success: true, orderId: updatedRecord.order_id, syncPending: true, message: 'Payment verified. Your order is saved; the Google Sheet needs a sync check.', order: dbOrderToSheetOrder(updatedRecord) });
     }
 
-    // Support accounts configured for manual capture: only mark an order paid after capture.
-    if (payment.status === 'authorized') {
-      await razorpay.payments.capture(paymentId, payment.amount, payment.currency);
-      payment = await razorpay.payments.fetch(paymentId);
-    }
-    if (payment.status !== 'captured' || payment.captured !== true) {
-      throw httpError(402, 'The payment has not been captured by Razorpay.');
-    }
+    res.json({ success: true, orderId: updatedRecord.order_id, message: 'Payment verified and order confirmed.', order: dbOrderToSheetOrder(updatedRecord) });
+  } catch (error) { next(error); }
+});
 
-    const products = await getProducts();
-    const product = products.find((item) => normalizeUrl(item.Link) === requestedUrl);
-    if (!product) throw httpError(409, 'Product details are no longer available. Contact support with your Razorpay payment ID.');
-    quote.product = product;
-    quote.productURL = asText(product.Link, 1000);
+// Authenticated customers can only retrieve orders matching the email in their verified Firebase ID token.
+app.get('/my-orders', authLimiter, requireFirebaseUser, async (req, res, next) => {
+  try {
+    const email = req.authUser.email;
+    const [dbResult, sheetResult] = await Promise.allSettled([
+      supabase.from('orders').select('*').eq('email', email).neq('payment_status', 'Payment Pending').order('order_date', { ascending: false }),
+      appsScriptGet(ORDER_SCRIPT_URL, { type: 'orders', email })
+    ]);
+    let dbOrders = [];
+    let sheetOrders = [];
+    let dbAvailable = false;
+    let sheetAvailable = false;
+    if (dbResult.status === 'fulfilled') {
+      if (dbResult.value.error) console.error('Supabase order read failed:', dbResult.value.error.message);
+      else { dbOrders = (dbResult.value.data || []).map(sheetOrderToClient); dbAvailable = true; }
+    } else console.error('Supabase order read failed:', dbResult.reason && dbResult.reason.message);
+    if (sheetResult.status === 'fulfilled' && Array.isArray(sheetResult.value)) { sheetOrders = sheetResult.value; sheetAvailable = true; }
+    else console.error('Order Sheet read failed:', sheetResult.reason && sheetResult.reason.message);
+    if (!dbAvailable && !sheetAvailable) throw new Error('Unable to read orders from Supabase or Google Sheets.');
 
-    const customer = validateCustomer(req.body);
-    const record = buildOrderRecord({
-      quote,
-      customer,
-      paymentMethod: 'UPI/Online Payment',
-      paymentStatus: 'Paid',
-      razorpayOrderId: payment.order_id,
-      razorpayPaymentId: payment.id
+    const merged = new Map();
+    sheetOrders.forEach(order => merged.set(String(order['Order ID']), order));
+    dbOrders.forEach(dbOrder => {
+      const id = String(dbOrder['Order ID']);
+      const sheetOrder = merged.get(id);
+      if (!sheetOrder) {
+        merged.set(id, dbOrder); // Keep a secure DB order visible if Sheet sync is pending.
+        return;
+      }
+      // The owner manages fulfilment in the Google Sheet. Preserve its live status/tracking fields,
+      // while retaining customer/order data from the private Supabase record.
+      const mergedOrder = { ...dbOrder };
+      if (dbOrder['Status'] !== 'Cancelled') {
+        mergedOrder['Status'] = sheetOrder['Status'] || dbOrder['Status'];
+      }
+      mergedOrder['Tracking'] = sheetOrder['Tracking'] || dbOrder['Tracking'] || '';
+      mergedOrder['Cancel Request'] = sheetOrder['Cancel Request'] || dbOrder['Cancel Request'] || '';
+      mergedOrder['Custom Status Message'] = sheetOrder['Custom Status Message'] || dbOrder['Custom Status Message'] || '';
+      merged.set(id, mergedOrder);
     });
-    const stored = await persistOrder(record);
-    if (!stored.sheetOk && !stored.supabaseOk) {
-      console.error('CRITICAL: Captured payment could not be written to either order store:', record.sheet['Order ID'], payment.id);
-    }
-
-    res.json({ success: true, message: 'Payment verified.', orderId: record.sheet['Order ID'] });
+    const result = Array.from(merged.values()).sort((a, b) => new Date(b.Date).getTime() - new Date(a.Date).getTime());
+    res.json(result);
   } catch (error) { next(error); }
 });
 
-// COD deliberately does NOT create or verify a Razorpay payment.
-app.post('/create-cod-order', paymentLimiter, async (req, res, next) => {
+app.post('/cancel-order', authLimiter, requireFirebaseUser, async (req, res, next) => {
   try {
-    requireOrderScript();
-    requireSupabase();
-    const quote = await getProductAndQuote(req.body.productURL, req.body.selectedSize, req.body.quantity);
-    quote.productURL = asText(quote.product.Link, 1000);
-    const customer = validateCustomer(req.body);
-    const record = buildOrderRecord({
-      quote,
-      customer,
-      paymentMethod: 'Cash on Delivery',
-      paymentStatus: 'Pending',
-      razorpayOrderId: null,
-      razorpayPaymentId: null
-    });
-    const stored = await persistOrder(record);
-    if (!stored.sheetOk && !stored.supabaseOk) {
-      throw httpError(503, 'The COD order could not be saved. Please contact support before placing it again.');
-    }
-    res.json({ success: true, orderId: record.sheet['Order ID'], amount: record.sheet['Total Price'] });
-  } catch (error) { next(error); }
-});
-
-// All customer order access is proxied through Render and protected by Firebase ID tokens.
-app.get('/api/orders', orderLimiter, requireFirebaseAuth, async (req, res, next) => {
-  try {
-    const email = authenticatedEmail(req);
-    const result = await callOrderSheet({ action: 'listOrders', email });
-    res.set('Cache-Control', 'no-store');
-    res.json(Array.isArray(result.orders) ? result.orders : []);
-  } catch (error) { next(error); }
-});
-
-app.post('/api/orders/cancel', orderLimiter, requireFirebaseAuth, async (req, res, next) => {
-  try {
-    const email = authenticatedEmail(req);
-    const orderId = asText(req.body.orderId, 100);
+    const orderId = cleanText(req.body.orderId, 80);
     if (!orderId) throw httpError(400, 'Order ID is required.');
-    const result = await callOrderSheet({ action: 'cancelOrder', orderId, email });
-    if (result.status !== 'cancelled' && result.status !== 'already_cancelled') {
-      throw httpError(409, result.message || 'This order cannot be cancelled.');
+    const { data: order, error } = await supabase.from('orders').select('*').eq('order_id', orderId).eq('email', req.authUser.email).maybeSingle();
+    if (error) throw new Error(`Supabase order lookup failed: ${error.message}`);
+    if (order) {
+      if (order.status !== 'Processing') throw httpError(409, 'This order can no longer be cancelled.');
+      const age = Date.now() - new Date(order.order_date).getTime();
+      if (!Number.isFinite(age) || age > 8 * 60 * 60 * 1000) throw httpError(409, 'The 8-hour cancellation period has ended.');
     }
-    res.json({ success: true, status: result.status });
-  } catch (error) { next(error); }
-});
-
-app.post('/api/orders/review', orderLimiter, requireFirebaseAuth, async (req, res, next) => {
-  try {
-    const email = authenticatedEmail(req);
-    const result = await callOrderSheet({
-      action: 'saveReview',
-      orderId: asText(req.body['Order ID'] || req.body.orderId, 100),
-      productURL: asText(req.body['Product URL'] || req.body.productURL, 1000),
-      rating: Number(req.body.Rating || req.body.rating),
-      review: asText(req.body.Review || req.body.review, 3000),
-      email,
-      image: asText(req.body.Image || req.body.image, 14 * 1024 * 1024)
+    const sheetResult = await appsScriptPost(ORDER_SCRIPT_URL, {
+      action: 'cancel', orderId, userEmail: req.authUser.email
     });
-    res.json({ status: result.status || 'success' });
+    if (!sheetResult || sheetResult.status !== 'success') {
+      throw httpError(409, sheetResult && sheetResult.message ? sheetResult.message : 'This order could not be cancelled.');
+    }
+    if (order) {
+      const { error: updateError } = await supabase.from('orders').update({
+        status: 'Cancelled', cancel_request: 'Yes', updated_at: new Date().toISOString()
+      }).eq('order_id', orderId).eq('email', req.authUser.email);
+      if (updateError) console.error('Sheet cancellation succeeded but Supabase update failed:', updateError.message);
+    }
+    res.json({ success: true, status: 'Cancelled' });
   } catch (error) { next(error); }
 });
 
-// Retain the supplied Meta-style webhook verification route, but move its tokens to Render env vars.
+app.post('/submit-review', authLimiter, requireFirebaseUser, async (req, res, next) => {
+  try {
+    const orderId = cleanText(req.body.orderId, 80);
+    const productURL = cleanText(req.body.productURL, 2000);
+    const rating = Number(req.body.rating);
+    const review = cleanText(req.body.review, 2000);
+    const imageBase64 = typeof req.body.imageBase64 === 'string' ? req.body.imageBase64 : '';
+    if (!orderId || !productURL) throw httpError(400, 'Order and product details are required.');
+    if (!Number.isFinite(rating) || rating < 0.5 || rating > 5) throw httpError(400, 'Rating must be between 0.5 and 5.');
+    if (review.length > 2000) throw httpError(400, 'Review is too long.');
+    if (imageBase64.length > 14 * 1024 * 1024) throw httpError(413, 'Review image is too large. Choose an image under 10 MB.');
+
+    const result = await appsScriptPost(ORDER_SCRIPT_URL, {
+      action: 'review', orderId, productURL, rating, review, userEmail: req.authUser.email, imageBase64
+    });
+    if (result.status === 'duplicate') return res.json({ success: true, status: 'duplicate', message: 'You already reviewed this order.' });
+    if (result.status !== 'success') throw httpError(400, result.message || 'Review could not be submitted.');
+    res.json({ success: true, status: 'success' });
+  } catch (error) { next(error); }
+});
+
+// Optional Meta/WhatsApp webhook. Configure both environment variables before using it.
 app.get('/webhook', (req, res) => {
   const mode = req.query['hub.mode'];
   const token = req.query['hub.verify_token'];
   const challenge = req.query['hub.challenge'];
-  const expected = process.env.WEBHOOK_VERIFY_TOKEN || '';
-  if (mode === 'subscribe' && expected && jsonEqualSafe(token, expected) && challenge) {
-    return res.status(200).send(String(challenge));
-  }
+  if (WHATSAPP_VERIFY_TOKEN && mode === 'subscribe' && token === WHATSAPP_VERIFY_TOKEN) return res.status(200).send(String(challenge || ''));
   return res.sendStatus(403);
 });
 
 app.post('/webhook', (req, res) => {
-  const appSecret = process.env.META_APP_SECRET || '';
-  const received = asText(req.headers['x-hub-signature-256'], 200);
-  if (!appSecret || !req.rawBody || !received.startsWith('sha256=')) {
-    return res.sendStatus(401);
-  }
-  const expected = 'sha256=' + crypto.createHmac('sha256', appSecret).update(req.rawBody).digest('hex');
-  if (!jsonEqualSafe(received, expected)) return res.sendStatus(401);
-
-  // Log only the webhook object type; avoid dumping customer message contents into Render logs.
-  console.log('Authenticated webhook received. Object:', asText(req.body && req.body.object, 80));
+  if (!WHATSAPP_APP_SECRET || !req.rawBody) return res.sendStatus(503);
+  const provided = req.get('x-hub-signature-256') || '';
+  const expected = 'sha256=' + crypto.createHmac('sha256', WHATSAPP_APP_SECRET).update(req.rawBody).digest('hex');
+  const a = Buffer.from(expected);
+  const b = Buffer.from(provided);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return res.sendStatus(401);
+  console.log('Verified Meta webhook event:', cleanText((req.body && req.body.object) || 'unknown', 60));
   return res.sendStatus(200);
 });
 
-app.use((error, req, res, next) => {
+app.use((req, res) => res.status(404).json({ success: false, error: 'Endpoint not found.' }));
+app.use((error, _req, res, _next) => {
+  if (error.message === 'Origin not allowed') return res.status(403).json({ success: false, error: 'Origin not allowed.' });
   const status = Number(error.status) || 500;
-  if (status >= 500) console.error('API error:', error.message);
-  res.status(status).json({
-    success: false,
-    error: status >= 500 ? 'Server error. Please try again later.' : error.message
-  });
+  if (status >= 500) console.error(error.stack || error.message);
+  res.status(status).json({ success: false, error: status >= 500 ? 'Server error. Please try again later.' : error.message });
 });
 
-app.listen(PORT, '0.0.0.0', () => {
-  console.log(`Aura Wardrobe API listening on port ${PORT}`);
-  if (missingCheckoutEnv.length) console.warn('Missing Razorpay env variables:', missingCheckoutEnv.join(', '));
-  if (!PRODUCT_SCRIPT_URL) console.warn('Missing PRODUCTS_SCRIPT_URL');
-  if (!ORDER_SHEET_URL || !ORDER_SCRIPT_SECRET) console.warn('Order Apps Script integration is not configured');
-  if (!supabase) console.warn('Supabase private order storage is not configured');
-  if (!firebaseReady) console.warn('Firebase Admin is not configured; /api/orders requires it');
-});
+app.listen(PORT, () => console.log(`Aura Wardrobe backend listening on port ${PORT}`));
