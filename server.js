@@ -213,18 +213,63 @@ async function readJsonResponse(response, serviceName) {
 }
 
 async function getProductRowFromSheet(productURL) {
+  // IMPORTANT: Read the complete public catalogue and match the Blogger URL here.
+  // This deliberately supports BOTH Apps Script versions:
+  //   1) the original doGet() that returns an array of products; and
+  //   2) the newer doGet(e) that supports ?action=lookup.
+  // Relying only on ?action=lookup caused a false "product not present" error
+  // when Render was still pointing at an older Apps Script deployment.
   const api = new URL(process.env.PRODUCTS_SCRIPT_URL);
-  api.searchParams.set('action', 'lookup');
-  api.searchParams.set('link', productURL);
+  ['action', 'link', 'url', 'productURL', 'type'].forEach((key) => api.searchParams.delete(key));
+
   const response = await fetchWithTimeout(api, {
     method: 'GET',
     headers: { Accept: 'application/json' }
   });
-  const result = await readJsonResponse(response, 'Product Apps Script');
-  if (!result || result.status === 'not_found' || result.error) {
-    throw new HttpError(404, 'This product is not present in the product Google Sheet.');
+  const payload = await readJsonResponse(response, 'Product Apps Script');
+
+  let rows = [];
+  if (Array.isArray(payload)) {
+    rows = payload;
+  } else if (payload && Array.isArray(payload.products)) {
+    rows = payload.products;
+  } else if (payload && Array.isArray(payload.data)) {
+    rows = payload.data;
+  } else if (payload && (payload.Link || payload.link)) {
+    // Also accept a direct single-product response from the lookup deployment.
+    rows = [payload];
   }
-  return result;
+
+  const wantedPath = productPathKey(productURL);
+  const matched = rows.find((row) => {
+    const rowLink = row && (row.Link || row.link || row.URL || row.url);
+    return rowLink && productPathKey(String(rowLink).trim()) === wantedPath;
+  });
+
+  if (matched) return matched;
+
+  if (!rows.length) {
+    const message = payload && (payload.message || payload.error || payload.status);
+    throw new HttpError(502, 'Product Apps Script did not return a product list. Check the deployed Web App URL and deployment access.', {
+      requestedPath: wantedPath,
+      responseMessage: message || 'Expected a JSON array of product rows.',
+      responseType: Array.isArray(payload) ? 'array' : typeof payload
+    });
+  }
+
+  // Product links are public catalogue data; include a short diagnostic so a
+  // wrong Render environment URL or a URL mismatch can be identified quickly.
+  const availablePaths = rows
+    .map((row) => row && (row.Link || row.link || row.URL || row.url))
+    .filter(Boolean)
+    .slice(0, 20)
+    .map((link) => productPathKey(String(link).trim()));
+
+  throw new HttpError(404, 'Render received the product catalogue, but could not match this product URL. Check PRODUCTS_SCRIPT_URL and the Product Link cell.', {
+    requestedPath: wantedPath,
+    productsReturned: rows.length,
+    availableProductPaths: availablePaths
+  });
 }
 
 function isAllowedBloggerUrl(value) {
